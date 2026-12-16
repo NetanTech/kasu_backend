@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 from app.models import Counterparty, Product, ProductAlias
 from app.models.enums import CounterpartyKind
 from app.services.normalization import normalize_key, similarity
+from app.services.units import split_product_phrase
 
 # Names this similar to an existing product but not identical are ambiguous: ask, don't guess.
 AMBIGUOUS_SIMILARITY = 0.82
@@ -31,8 +32,12 @@ def resolve_product(
     force_new: bool = False,
 ) -> Resolution[Product]:
     """Exact alias match -> that product. Near-miss -> ambiguity issue (unless the user said
-    it's a new product via force_new). Otherwise create a new product if allowed."""
-    key = normalize_key(name)
+    it's a new product via force_new). Otherwise create a new product if allowed.
+
+    Quantity and unit words ("50kg rice", "one bag rice") are not part of the identity, so they
+    are stripped first: "Rice", "RICE" and "50kg rice" all name the same product."""
+    core = split_product_phrase(name).name
+    key = normalize_key(core)
     if not key:
         return Resolution(None)
 
@@ -45,18 +50,18 @@ def resolve_product(
         return Resolution(alias.product)
 
     products = db.scalars(select(Product).where(Product.business_id == business_id)).all()
-    best = max(products, key=lambda p: similarity(p.name, name), default=None)
-    if not force_new and best and similarity(best.name, name) >= AMBIGUOUS_SIMILARITY:
+    best = max(products, key=lambda p: similarity(p.name, core), default=None)
+    if not force_new and best and similarity(best.name, core) >= AMBIGUOUS_SIMILARITY:
         return Resolution(
             None,
-            issue=f"'{name}' looks like existing product '{best.name}'. Is it the same product?",
+            issue=f"'{core}' looks like existing product '{best.name}'. Is it the same product?",
             suggestion=best.name,
         )
 
     if not create:
-        return Resolution(None, issue=f"Unknown product '{name}'")
+        return Resolution(None, issue=f"Unknown product '{core}'")
 
-    product = Product(business_id=business_id, name=name.strip())
+    product = Product(business_id=business_id, name=core)
     product.aliases.append(ProductAlias(business_id=business_id, alias_key=key))
     db.add(product)
     db.flush()
@@ -68,7 +73,9 @@ class AliasConflict(Exception):
 
 
 def add_product_alias(db: Session, product: Product, alias: str) -> None:
-    key = normalize_key(alias)
+    key = normalize_key(split_product_phrase(alias).name)
+    if not key:
+        raise AliasConflict(f"'{alias}' doesn't name a product")
     exists = db.scalar(
         select(ProductAlias).where(
             ProductAlias.business_id == product.business_id, ProductAlias.alias_key == key

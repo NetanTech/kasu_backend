@@ -122,6 +122,33 @@ class ImportRowStatus(StrEnum):
     UNRESOLVED = "unresolved"  # could not be turned into a transaction (PRD §7.1)
 
 
+class Plan(StrEnum):
+    """What a business subscribes to (PRD §29). Enterprise / API is by contract, not listed."""
+
+    FREE = "free"  # micro businesses
+    STARTER = "starter"
+    GROWTH = "growth"
+    BUSINESS = "business"
+    ACCOUNTANT = "accountant"
+
+
+class ConsentPurpose(StrEnum):
+    """What a consent is for (PRD §31). Each purpose is granted or withdrawn on its own."""
+
+    # A person. Accepted at sign-up; it can't be withdrawn (delete the account instead).
+    TERMS = "terms"
+    # A person. De-identified, aggregated data may be used to improve KASU.
+    PRODUCT_IMPROVEMENT = "product_improvement"
+    # A business. A lender may use the business's health and cash-flow summary for a credit
+    # assessment. KASU never approves or rejects credit itself (PRD, B2B section).
+    LENDING_ASSESSMENT = "lending_assessment"
+
+
+PERSON_PURPOSES = (ConsentPurpose.TERMS, ConsentPurpose.PRODUCT_IMPROVEMENT)
+BUSINESS_PURPOSES = (ConsentPurpose.LENDING_ASSESSMENT,)
+NON_WITHDRAWABLE = frozenset({ConsentPurpose.TERMS})
+
+
 class BriefStatus(StrEnum):
     READY = "ready"
     INSUFFICIENT_DATA = "insufficient_data"  # the brief is a prompt to add more records
@@ -129,3 +156,39 @@ class BriefStatus(StrEnum):
 
 class NotificationKind(StrEnum):
     WEEKLY_BRIEF = "weekly_brief"
+
+
+class MarketSourceKind(StrEnum):
+    """Where a market price came from (PRD §14). The kind sets how much the price can be trusted."""
+
+    PUBLISHED = "published"  # a named publication or official bulletin
+    MARKET_SURVEY = "market_survey"  # someone checked it in a market or with a supplier
+    REPORTED = "reported"  # a quote passed on by someone, not checked
+
+
+class AnalyticsEventName(StrEnum):
+    """Product analytics events (PRD §30). `recorded` means a confirmed ledger write (D8)."""
+
+    SIGNUP = "signup"  # business created
+    FIRST_IMPORT = "first_import"
+    FIRST_DASHBOARD = "first_dashboard"
+    FIRST_QUESTION = "first_question"  # first insights / ask
+    RECORDED = "recorded"  # confirmed transaction written or confirmed
+
+
+class SyncEntityType(StrEnum):
+    TRANSACTION = "transaction"
+    PRODUCT = "product"
+
+
+class SyncOpKind(StrEnum):
+    CREATE = "create"
+    CORRECT = "correct"
+    VOID = "void"
+
+
+class SyncOpStatus(StrEnum):
+    ACCEPTED = "accepted"
+    NEEDS_REVIEW = "needs_review"
+    REJECTED = "rejected"
+    RESOLVED = "resolved"

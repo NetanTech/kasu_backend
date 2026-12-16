@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import BusinessContext, get_current_user, require
 from app.core.db import get_db
+from app.core.tenancy import system_scope
 from app.models import BusinessMember, Notification, User, WeeklyBrief
 from app.models.base import utcnow
 from app.models.enums import ROLE_PERMISSIONS, NotificationKind, Permission
@@ -122,12 +123,14 @@ def list_notifications(
     db: Session = Depends(get_db),
 ) -> list[Notification]:
     """Your notifications across all your businesses, newest first."""
-    stmt = _visible(user)
-    if business_id:
-        stmt = stmt.where(Notification.business_id == business_id)
-    if unopened_only:
-        stmt = stmt.where(Notification.opened_at.is_(None))
-    return list(db.scalars(stmt.order_by(Notification.created_at.desc()).limit(limit)))
+    # Spans businesses, filtered by your user id and your current memberships (_visible).
+    with system_scope(db):
+        stmt = _visible(user)
+        if business_id:
+            stmt = stmt.where(Notification.business_id == business_id)
+        if unopened_only:
+            stmt = stmt.where(Notification.opened_at.is_(None))
+        return list(db.scalars(stmt.order_by(Notification.created_at.desc()).limit(limit)))
 
 
 @notifications_router.post("/{notification_id}/open", response_model=NotificationOut)
@@ -137,13 +140,16 @@ def open_notification(
     db: Session = Depends(get_db),
 ) -> Notification:
     """Mark a notification opened (e.g. when the user taps it)."""
-    n = db.scalar(_visible(user).where(Notification.id == notification_id))
-    if n is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Notification not found")
-    if n.brief_id is not None:
-        briefs.mark_brief_opened(db, n.brief_id, user.id)
-    elif n.opened_at is None:
-        n.opened_at = utcnow()
-    db.commit()
-    db.refresh(n)
-    return n
+    # Spans businesses, filtered by your user id and your current memberships (_visible).
+    with system_scope(db):
+        n = db.scalar(_visible(user).where(Notification.id == notification_id))
+        if n is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Notification not found")
+        if n.brief_id is not None:
+            # The brief's own opened flag is per user, in that brief's business.
+            briefs.mark_brief_opened(db, n.brief_id, user.id)
+        elif n.opened_at is None:
+            n.opened_at = utcnow()
+        db.commit()
+        db.refresh(n)
+        return n

@@ -6,6 +6,7 @@ from decimal import Decimal
 from sqlalchemy import select, update
 
 from app.models import Business, WeeklyBrief
+from app.services.analytics import BASIS_LABELS
 from app.services.briefs import last_completed_week_end, open_rate, run_weekly_briefs
 from tests.conftest import register
 from tests.test_team import join
@@ -103,7 +104,7 @@ def test_weekly_job_generates_delivers_and_tracks_opens(client, api, business, d
     for line in brief["highlights"]:
         assert line["text"] and line["evidence"]
         assert line["confidence"] in ("high", "medium", "low")
-        assert line["basis"] in ("calculated", "estimated")
+        assert line["basis"] in BASIS_LABELS
     api.get(f"/briefs/{listed['id']}")  # opening twice counts once
 
     stats = api.get("/briefs/stats").json()

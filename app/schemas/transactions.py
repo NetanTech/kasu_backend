@@ -1,5 +1,5 @@
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any
 
@@ -29,6 +29,11 @@ class TransactionCreate(BaseModel):
     counterparty_name: str | None = Field(default=None, max_length=200)
     category: str | None = Field(default=None, max_length=100)
     description: str | None = Field(default=None, max_length=2000)
+    channel: str | None = Field(
+        default=None, max_length=100, description="How the sale happened, e.g. walk-in, WhatsApp."
+    )
+    location: str | None = Field(default=None, max_length=100)
+    occurred_time: time | None = Field(default=None, description="Time of day, e.g. 14:30.")
     client_ref: str | None = Field(
         default=None,
         max_length=200,
@@ -47,7 +52,15 @@ class TransactionCorrect(BaseModel):
     product_id: uuid.UUID | None = None
     category: str | None = Field(default=None, max_length=100)
     description: str | None = Field(default=None, max_length=2000)
+    channel: str | None = Field(default=None, max_length=100)
+    location: str | None = Field(default=None, max_length=100)
+    occurred_time: time | None = None
     reason: str | None = Field(default=None, max_length=500)
+    # Offline sync (PRD §7.4 / D7): client_ref queues the op; base_version detects conflicts.
+    client_ref: str | None = Field(default=None, max_length=200)
+    base_version: int | None = Field(
+        default=None, ge=1, description="Server version the client last saw."
+    )
 
 
 class VoidIn(BaseModel):
@@ -62,14 +75,20 @@ class TransactionOut(ORM):
     occurred_on: date
     amount_minor: int
     currency: str
+    # quantity/unit are in the product's canonical unit; entered_* is what was typed, if converted.
     quantity: Decimal | None
     unit: str | None
+    entered_quantity: Decimal | None = None
+    entered_unit: str | None = None
     product_id: uuid.UUID | None
     product_name: str | None = None
     counterparty_id: uuid.UUID | None
     counterparty_name: str | None = None
     category: str | None
     description: str | None
+    channel: str | None
+    location: str | None
+    occurred_time: time | None
     source: TransactionSource
     source_ref: str | None
     client_ref: str | None

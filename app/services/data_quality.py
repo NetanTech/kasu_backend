@@ -25,6 +25,12 @@ from app.models.enums import ImportRowStatus, TransactionEventType, TransactionS
 CRITICAL_FIELDS = ("kind", "occurred_on", "amount_minor", "quantity", "product_id")
 
 
+def utc_today() -> date:
+    """The day the window's bounds are measured in. Records are stamped in UTC, so the default
+    end must be a UTC date too; the machine's local date can lag behind it."""
+    return datetime.now(UTC).date()
+
+
 def _pct(part: int, whole: int) -> Decimal | None:
     if not whole:
         return None

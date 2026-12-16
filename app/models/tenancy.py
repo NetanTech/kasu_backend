@@ -1,6 +1,7 @@
 import uuid
+from datetime import date
 
-from sqlalchemy import Boolean, ForeignKey, String, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, Date, ForeignKey, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.db import Base
@@ -30,6 +31,10 @@ class Business(UUIDPk, CreatedAt, Base):
     country: Mapped[str] = mapped_column(String(2), default="NG")
     currency: Mapped[str] = mapped_column(String(3), default="NGN")
     created_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    # Cash on hand before ledger activity on/after opening_cash_as_of (PRD §11, D5).
+    # When as_of is null, the opening applies before every recorded transaction.
+    opening_cash_minor: Mapped[int] = mapped_column(BigInteger, default=0)
+    opening_cash_as_of: Mapped[date | None] = mapped_column(Date)
 
     members: Mapped[list["BusinessMember"]] = relationship(back_populates="business")
 

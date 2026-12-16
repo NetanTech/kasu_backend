@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import BusinessContext, get_business, require
+from app.core.clock import local_today
 from app.core.db import get_db
 from app.models import StockCount
 from app.models.enums import Permission
@@ -17,7 +18,7 @@ router = APIRouter(prefix="/businesses/{business_id}/stock-counts", tags=["stock
 
 
 def _view(db: Session, ctx: BusinessContext, counts: list[StockCount]) -> LedgerView:
-    until = max([date.today(), *(c.counted_on for c in counts)])
+    until = max([local_today(), *(c.counted_on for c in counts)])
     return LedgerView(db, ctx.id, until)
 
 

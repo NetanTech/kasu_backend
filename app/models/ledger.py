@@ -6,7 +6,7 @@ snapshot, so history is never silently overwritten and the ledger can be rebuilt
 """
 
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 
 from sqlalchemy import (
@@ -20,6 +20,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    Time,
     UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -61,7 +62,10 @@ class Transaction(UUIDPk, CreatedAt, Base):
     currency: Mapped[str] = mapped_column(String(3), default="NGN")
 
     quantity: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
-    unit: Mapped[str | None] = mapped_column(String(50))
+    unit: Mapped[str | None] = mapped_column(String(50))  # canonical: the product's base unit
+    # What was typed, kept for audit when it was converted to the base unit (PRD §9).
+    entered_quantity: Mapped[Decimal | None] = mapped_column(Numeric(18, 4))
+    entered_unit: Mapped[str | None] = mapped_column(String(50))
     product_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("products.id", ondelete="SET NULL"), index=True
     )
@@ -70,6 +74,10 @@ class Transaction(UUIDPk, CreatedAt, Base):
     )
     category: Mapped[str | None] = mapped_column(String(100))
     description: Mapped[str | None] = mapped_column(Text)
+    # Where and when the sale happened (PRD §10.2). All optional: older records don't have them.
+    channel: Mapped[str | None] = mapped_column(String(100))  # normalized, e.g. walk_in
+    location: Mapped[str | None] = mapped_column(String(100))
+    occurred_time: Mapped[time | None] = mapped_column(Time)
 
     source: Mapped[TransactionSource] = mapped_column(str_enum(TransactionSource))
     source_ref: Mapped[str | None] = mapped_column(String(200))  # e.g. "import_row:<uuid>"

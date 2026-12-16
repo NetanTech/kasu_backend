@@ -1,7 +1,8 @@
-"""Read CSV / XLSX / XLS into plain rows of cells. No interpretation happens here."""
+"""Read CSV, XLSX, XLS and PDF tables into plain rows of cells. No interpretation happens here."""
 
 import csv
 import io
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -88,6 +89,57 @@ def _read_xls(data: bytes) -> list[Sheet]:
     return sheets
 
 
+NO_TEXT_PDF = (
+    "This PDF has no selectable text, so it's probably a scan or a photo. Scanned documents "
+    "need OCR, which isn't supported yet. Export the statement as a text PDF or CSV instead."
+)
+# Tables without ruling lines (most statements and price lists): align columns by text position.
+_TEXT_TABLE = {"vertical_strategy": "text", "horizontal_strategy": "text"}
+
+
+def _clean_cells(row: list[Any]) -> list[Any]:
+    """Collapse whitespace and newlines inside each cell; empty cells become None."""
+    cleaned: list[Any] = []
+    for cell in row:
+        text = " ".join(str(cell).split()) if cell is not None else ""
+        cleaned.append(text or None)
+    return cleaned
+
+
+def _read_pdf(data: bytes) -> list[Sheet]:
+    """Tables first (ruled, then aligned by text), then lines split on wide gaps. A header that
+    repeats at the top of later pages is dropped, so the document reads as one table."""
+    import pdfplumber
+
+    tables: list[list[list[Any]]] = []
+    with pdfplumber.open(io.BytesIO(data)) as pdf:
+        for page in pdf.pages:
+            found = page.extract_tables() or page.extract_tables(_TEXT_TABLE)
+            if found:
+                tables.extend(found)
+                continue
+            lines = [line.strip() for line in (page.extract_text() or "").splitlines()]
+            lines = [line for line in lines if line]
+            if lines:
+                tables.append([re.split(r"\s{2,}|\t", line) for line in lines])
+    if not tables:
+        raise UnsupportedFile(NO_TEXT_PDF)
+
+    rows: list[list[Any]] = []
+    header: list[Any] | None = None
+    for table in tables:
+        for raw in table:
+            row = _clean_cells(raw)
+            if not any(row):
+                continue
+            if header is None:
+                header = row
+            elif row == header:
+                continue
+            rows.append(row)
+    return [Sheet("PDF", _trim(rows[:MAX_ROWS]))]
+
+
 def read_file(filename: str, data: bytes) -> list[Sheet]:
     name = filename.lower()
     try:
@@ -97,11 +149,13 @@ def read_file(filename: str, data: bytes) -> list[Sheet]:
             return _read_xlsx(data)
         if name.endswith(".xls"):
             return _read_xls(data)
+        if name.endswith(".pdf"):
+            return _read_pdf(data)
     except UnsupportedFile:
         raise
     except Exception as exc:  # corrupt or mislabelled files
         raise UnsupportedFile(f"Could not read '{filename}': {exc}") from exc
-    raise UnsupportedFile("Only CSV, XLSX and XLS files are supported")
+    raise UnsupportedFile("Only CSV, Excel and PDF files are supported")
 
 
 def pick_sheet(sheets: list[Sheet], name: str | None = None) -> Sheet:

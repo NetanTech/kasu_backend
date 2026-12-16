@@ -1,11 +1,12 @@
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import BusinessContext, forbidden, get_business, get_current_user, require
 from app.core.db import get_db
+from app.core.tenancy import system_scope
 from app.models import AccessDenial, AuditEvent, BusinessMember, Invitation, User
 from app.models.enums import ROLE_PERMISSIONS, Permission
 from app.schemas.business import BusinessOut
@@ -23,6 +24,14 @@ from app.schemas.team import (
     TransferIn,
 )
 from app.services import team
+from app.services.billing import require_team_seat
+from app.services.normalization import from_minor
+from app.services.ratelimit import (
+    client_ip,
+    invite_create_limits,
+    invite_public_limits,
+    spend,
+)
 from app.services.security import AccessDenied
 from app.services.team import TeamError
 
@@ -177,6 +186,8 @@ def create_invitation(
     db: Session = Depends(get_db),
 ) -> InvitationCreated:
     """Invite someone by email. Returns a link to share (e.g. on WhatsApp); it's shown once."""
+    spend(invite_create_limits(ctx.user.id), user_id=ctx.user.id)
+    require_team_seat(db, ctx.id)
     try:
         invitation, token = team.create_invitation(
             db, ctx.id, ctx.user, ctx.role, body.email, body.role
@@ -226,33 +237,52 @@ def revoke_invitation(
 
 
 @public_router.post("/preview", response_model=InvitationPreview)
-def preview_invitation(body: AcceptIn, db: Session = Depends(get_db)) -> InvitationPreview:
+def preview_invitation(
+    body: AcceptIn, request: Request, db: Session = Depends(get_db)
+) -> InvitationPreview:
     """What an invite link is for, so the landing page can say "Ada invited you to join
     Mama Nkechi Provisions as staff". No login needed; the token is the credential."""
-    try:
-        invitation = team.find_by_token(db, body.token)
-    except TeamError as exc:
-        _fail(db, exc)
-    return InvitationPreview(
-        business_name=invitation.business.name,
-        role=invitation.role,
-        email=invitation.email,
-        invited_by_name=invitation.inviter.full_name if invitation.inviter else None,
-        expires_at=invitation.expires_at,
-    )
+    spend(invite_public_limits(client_ip(request)))
+    # The token is the credential: it finds the invitation, whichever business it belongs to.
+    with system_scope(db):
+        try:
+            invitation = team.find_by_token(db, body.token)
+        except TeamError as exc:
+            _fail(db, exc)
+        return InvitationPreview(
+            business_name=invitation.business.name,
+            role=invitation.role,
+            email=invitation.email,
+            invited_by_name=invitation.inviter.full_name if invitation.inviter else None,
+            expires_at=invitation.expires_at,
+        )
 
 
 @public_router.post("/accept", response_model=BusinessOut)
 def accept_invitation(
     body: AcceptIn,
+    request: Request,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> BusinessOut:
     """Join the business. You must be signed in with the email the invite was sent to."""
-    try:
-        member = team.accept_invitation(db, body.token, user)
-        db.commit()
-    except TeamError as exc:
-        _fail(db, exc, user=user)
-    business = member.business
-    return BusinessOut.model_validate({**business.__dict__, "role": member.role})
+    spend(invite_public_limits(client_ip(request)), user_id=user.id)
+    # The token finds the invitation in any business; accepting writes into that business only.
+    with system_scope(db):
+        try:
+            member = team.accept_invitation(db, body.token, user)
+            db.commit()
+        except TeamError as exc:
+            _fail(db, exc, user=user)
+        business = member.business
+        return BusinessOut(
+            id=business.id,
+            name=business.name,
+            sector=business.sector,
+            country=business.country,
+            currency=business.currency,
+            created_at=business.created_at,
+            opening_cash=from_minor(business.opening_cash_minor),
+            opening_cash_as_of=business.opening_cash_as_of,
+            role=member.role,
+        )

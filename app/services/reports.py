@@ -67,6 +67,8 @@ def _brief_lines(s: Snapshot) -> list[dict]:
                 text,
                 "revenue",
                 conf,
+                # A plain total is known; a comparison with the previous week is calculated.
+                basis="calculated" if rev_chg is not None else "known",
                 change_pct=rev_chg,
                 revenue=revenue,
                 previous_revenue=o["previous"]["revenue"],
@@ -133,7 +135,7 @@ def _brief_lines(s: Snapshot) -> list[dict]:
     fast = [i for i in s.inventory["_items"] if i.movement == "fast" and i.days_left is not None]
     if fast:
         i = max(fast, key=lambda i: i.revenue_in_window)
-        counted = i.stock_basis == "counted"
+        counted = i.stock_basis == "known"
         lines.append(
             _line(
                 f"{i.name}, your fastest-selling product, has about "
@@ -141,7 +143,8 @@ def _brief_lines(s: Snapshot) -> list[dict]:
                 "days_of_stock",
                 # Stock worked out from records alone is an estimate until someone counts it.
                 conf if counted else _at_most(conf, "medium"),
-                basis="calculated" if counted else "estimated",
+                # Days left projects the current sales pace forward, so it is a forecast.
+                basis="forecast",
                 product=i.name,
                 days_left=i.days_left.quantize(Decimal("0.1")),
                 stock_basis=i.stock_basis,
@@ -155,6 +158,7 @@ def _brief_lines(s: Snapshot) -> list[dict]:
                 f"₦{withdrawn:,.0f} was taken out for personal use.",
                 "personal_and_withdrawals",
                 conf,
+                basis="known",
                 change_pct=o["change_vs_previous_pct"]["personal_and_withdrawals"],
                 personal_expenses=o["personal_expenses"]["value"],
                 owner_withdrawals=o["owner_withdrawals"]["value"],
@@ -221,7 +225,7 @@ def weekly_brief(
             "highlights": [],
             "recommendations": [],
             "alerts": [],
-            "health_score": {"score": None, "band": None},
+            "health_score": {"score": None, "band": None, "basis": None},
             "confidence": s.overview["confidence"],
             "data": s.overview["data"],
             "text": "\n".join([title, "", prompt]),
@@ -270,7 +274,11 @@ def weekly_brief(
         "highlights": highlights,
         "recommendations": recommendations,
         "alerts": [i.as_dict() for i in insights if i.severity in ("critical", "warning")],
-        "health_score": {"score": health["score"], "band": health["band"]},
+        "health_score": {
+            "score": health["score"],
+            "band": health["band"],
+            "basis": health["basis"],
+        },
         "confidence": s.overview["confidence"],
         "data": s.overview["data"],
         # Ready to send over WhatsApp/SMS/email (WhatsApp-style *bold* / _italic_).
@@ -279,6 +287,8 @@ def weekly_brief(
 
 
 def dashboard(db: Session, business_id, start: date, end: date, include_provisional=False) -> dict:
+    from app.services.inflation import input_inflation_from
+
     view = LedgerView(db, business_id, end, include_provisional)
     s = build_snapshot(view, start, end)
     insights = insights_from(s)
@@ -298,10 +308,13 @@ def dashboard(db: Session, business_id, start: date, end: date, include_provisio
                 "net_cash_flow",
                 "cash_in",
                 "cash_out",
+                "cash_balance",
+                "opening_cash",
                 "receivables",
                 "payables",
             )
         },
+        "cash_bridge": o["cash_bridge"],
         "change_vs_previous_pct": o["change_vs_previous_pct"],
         "business_vs_personal": {
             "net_profit": o["net_profit"],
@@ -321,10 +334,7 @@ def dashboard(db: Session, business_id, start: date, end: date, include_provisio
         "inventory": public(s.inventory)["summary"],
         "customers": s.customers["summary"],
         "trend": trends_from(view, trend_start, end, "month")["series"],
-        "inflation": {
-            "available": False,
-            "note": "Inflation comparison needs a few months of data and an inflation source.",
-        },
+        "inflation": {**s.inflation, "input_costs": input_inflation_from(view, start, end)},
         "confidence": o["confidence"],
         "data": o["data"],
     }

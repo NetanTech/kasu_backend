@@ -12,7 +12,12 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 # Allow tests to point Alembic at another database via config attributes.
-url = config.attributes.get("database_url") or get_settings().database_url
+settings = get_settings()
+url = (
+    config.attributes.get("database_url")
+    or settings.migrations_database_url
+    or settings.database_url
+)
 config.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
 
 target_metadata = Base.metadata

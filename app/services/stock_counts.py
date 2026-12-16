@@ -8,6 +8,7 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.clock import local_today
 from app.models import Business, Product, StockCount
 from app.models.base import utcnow
 from app.services.analytics import LedgerView, StockAdjustment, money
@@ -36,7 +37,7 @@ def record_counts(
     counted_on: date,
     items: list[CountItem],
 ) -> list[StockCount]:
-    if counted_on > date.today() + timedelta(days=1):
+    if counted_on > local_today() + timedelta(days=1):
         raise CountError("A stock count can't be dated in the future")
 
     product_ids: list[uuid.UUID] = []

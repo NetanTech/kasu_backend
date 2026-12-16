@@ -15,7 +15,7 @@ import sys
 from dataclasses import asdict
 from datetime import date
 
-from app.core.db import SessionLocal
+from app.core.tenancy import system_session
 from app.services.briefs import run_weekly_briefs
 
 
@@ -28,7 +28,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    with SessionLocal() as db:
+    # Every business, not one tenant: the job is cross-tenant by design.
+    with system_session() as db:
         summary = run_weekly_briefs(db, today=args.today)
     print(json.dumps(asdict(summary), default=str))
     return 1 if summary.failed else 0

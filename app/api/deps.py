@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.core.db import get_db
 from app.core.security import decode_token
+from app.core.tenancy import set_tenant, system_scope
 from app.models import Business, BusinessMember, User
 from app.models.enums import ROLE_PERMISSIONS, MemberRole, Permission
 from app.services.security import AccessDenied
@@ -65,11 +66,14 @@ def get_business(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> BusinessContext:
-    row = db.execute(
-        select(Business, BusinessMember.role)
-        .join(BusinessMember, BusinessMember.business_id == Business.id)
-        .where(Business.id == business_id, BusinessMember.user_id == user.id)
-    ).first()
+    # Membership is the check itself, so it runs in system scope: before it passes, the request
+    # has no tenant and row-level security would hide the very rows that prove it.
+    with system_scope(db):
+        row = db.execute(
+            select(Business, BusinessMember.role)
+            .join(BusinessMember, BusinessMember.business_id == Business.id)
+            .where(Business.id == business_id, BusinessMember.user_id == user.id)
+        ).first()
     if row is None:
         # 404, not 403: don't reveal that a business the user can't access exists.
         raise AccessDenied(
@@ -79,6 +83,7 @@ def get_business(
             user_id=user.id,
             business_id=business_id,
         )
+    set_tenant(db, business_id)  # from here on, this request sees only this business
     return BusinessContext(business=row[0], user=user, role=row[1])
 
 

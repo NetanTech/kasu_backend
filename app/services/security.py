@@ -14,7 +14,7 @@ from typing import Any
 
 from fastapi import HTTPException, Request
 
-from app.core.db import SessionLocal
+from app.core.tenancy import system_session
 from app.models import AccessDenial
 
 log = logging.getLogger("kasu.security")
@@ -61,7 +61,8 @@ def record_denial(request: Request, exc: AccessDenied) -> None:
         ip,
     )
     try:
-        with SessionLocal() as session:
+        # A refused request has no tenant, and the log must hold rows for every business.
+        with system_session() as session:
             session.add(
                 AccessDenial(
                     user_id=exc.user_id,

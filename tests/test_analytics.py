@@ -1,3 +1,5 @@
+from app.services.analytics import BASIS_LABELS
+
 OCT = {"start": "2026-10-01", "end": "2026-10-31"}
 
 
@@ -63,6 +65,51 @@ def test_profit_is_labelled_estimated_without_cost_basis(api):
     assert any("estimated" in r for r in o["confidence"]["reasons"])
 
 
+def test_overview_labels_without_cost_basis(api):
+    _txn(api, "sale", 100_000)
+    _txn(api, "purchase", 60_000, description="market goods")
+
+    o = api.get("/analytics/overview", params=OCT).json()
+    # Recorded totals are known; a profit that rests on an assumed cost is estimated.
+    assert o["revenue"]["basis"] == "known"
+    assert o["cash_in"]["basis"] == "known"
+    assert o["net_profit"]["basis"] == "estimated"
+    assert o["gross_margin_basis"] == "estimated"
+
+
+def test_overview_figures_carry_the_right_labels(api):
+    _txn(api, "purchase", 320_000, "2026-10-01", product_name="Rice", quantity="2")
+    _txn(api, "sale", 200_000, "2026-10-03", product_name="Rice", quantity="1")
+    _txn(api, "expense", 10_000, "2026-10-04", category="rent")
+    _txn(api, "owner_withdrawal", 200_000, "2026-10-05", description="House rent")
+
+    o = api.get("/analytics/overview", params=OCT).json()
+    assert o["revenue"]["basis"] == "known"
+    assert o["operating_expenses"]["basis"] == "known"
+    assert o["owner_withdrawals"]["basis"] == "known"
+    assert o["receivables"]["basis"] == "known"
+    assert o["net_cash_flow"]["basis"] == "calculated"
+    assert o["cost_of_goods_sold"]["basis"] == "calculated"
+    assert o["gross_margin_basis"] == "calculated"
+    assert o["net_profit"]["basis"] == "calculated"
+    assert o["retained_in_business"]["basis"] == "calculated"
+
+    # Every labelled figure in the response uses the PRD label set.
+    labels = list(_labels(o))
+    assert labels and set(labels) <= set(BASIS_LABELS)
+
+
+def _labels(node):
+    if isinstance(node, dict):
+        if "value" in node and "basis" in node:
+            yield node["basis"]
+        for value in node.values():
+            yield from _labels(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _labels(value)
+
+
 def test_no_purchase_data_is_low_confidence(api):
     _txn(api, "sale", 100_000)
     o = api.get("/analytics/overview", params=OCT).json()
@@ -124,3 +171,53 @@ def test_provisional_excluded_until_confirmed(api, client):
     o2 = api.get("/analytics/overview", params=OCT).json()
     assert _v(o2, "operating_expenses") == "500.00"
     assert o2["data"]["provisional_excluded"] == 0
+
+
+def test_cash_balance_uses_opening_and_ignores_voided(api):
+    """PRD §11 / D5: opening cash + ledger cash moves; voided rows never count."""
+    patched = api.patch(
+        "",
+        json={"opening_cash": "500000.00", "opening_cash_as_of": "2026-10-01"},
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["opening_cash"] == "500000.00"
+    assert patched.json()["opening_cash_as_of"] == "2026-10-01"
+
+    _txn(api, "sale", 100_000, "2026-10-05")
+    voided = _txn(api, "expense", 40_000, "2026-10-06", category="rent")
+    assert (
+        api.post(f"/transactions/{voided['id']}/void", json={"reason": "wrong"}).status_code == 200
+    )
+    _txn(api, "owner_withdrawal", 50_000, "2026-10-07")
+
+    o = api.get("/analytics/overview", params=OCT).json()
+    # 500k opening + 100k sale - 50k withdrawal; voided expense excluded
+    assert _v(o, "cash_balance") == "550000.00"
+    assert o["cash_balance"]["basis"] == "calculated"
+    assert o["opening_cash"]["value"] == "500000.00"
+    assert o["opening_cash"]["as_of"] == "2026-10-01"
+    assert o["cash_bridge"]["closing_cash"]["value"] == "550000.00"
+    assert o["cash_bridge"]["opening_cash"]["value"] == "500000.00"
+    assert o["cash_bridge"]["unexplained_difference"]["value"] == "0.00"
+
+    # Editing opening cash moves the balance by the same amount.
+    assert api.patch("", json={"opening_cash": "600000.00"}).status_code == 200
+    o2 = api.get("/analytics/overview", params=OCT).json()
+    assert _v(o2, "cash_balance") == "650000.00"
+
+
+def test_cash_bridge_ties_profit_to_cash(api):
+    """D5: profit, stock, debts and withdrawals explain the cash move; residual is unexplained."""
+    _txn(api, "purchase", 320_000, "2026-10-01", product_name="Rice", quantity="2")
+    _txn(api, "sale", 200_000, "2026-10-03", product_name="Rice", quantity="1")
+    _txn(api, "expense", 10_000, "2026-10-04", category="rent")
+    _txn(api, "owner_withdrawal", 200_000, "2026-10-05", description="House rent")
+
+    o = api.get("/analytics/overview", params=OCT).json()
+    b = o["cash_bridge"]
+    assert _v(o, "cash_balance") == _v(o, "net_cash_flow") == "-330000.00"
+    assert b["net_profit"]["value"] == "30000.00"
+    assert b["stock_value_increase"]["value"] == "160000.00"
+    assert b["owner_withdrawals"]["value"] == "200000.00"
+    assert b["unexplained_difference"]["value"] == "0.00"
+    assert b["closing_cash"]["value"] == "-330000.00"

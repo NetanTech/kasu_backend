@@ -3,13 +3,14 @@
 import hashlib
 import uuid
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, time, timedelta
 from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.clock import local_today
 from app.models import Transaction, TransactionEvent
 from app.models.base import utcnow
 from app.models.enums import (
@@ -29,10 +30,15 @@ CORRECTABLE_FIELDS = (
     "amount_minor",
     "quantity",
     "unit",
+    "entered_quantity",
+    "entered_unit",
     "product_id",
     "counterparty_id",
     "category",
     "description",
+    "channel",
+    "location",
+    "occurred_time",
 )
 
 SNAPSHOT_FIELDS = (*CORRECTABLE_FIELDS, "status", "currency", "confidence", "source", "source_ref")
@@ -52,10 +58,15 @@ class TransactionDraft:
     currency: str = "NGN"
     quantity: Decimal | None = None
     unit: str | None = None
+    entered_quantity: Decimal | None = None
+    entered_unit: str | None = None
     product_id: uuid.UUID | None = None
     counterparty_id: uuid.UUID | None = None
     category: str | None = None
     description: str | None = None
+    channel: str | None = None
+    location: str | None = None
+    occurred_time: time | None = None
     source_ref: str | None = None
     client_ref: str | None = None
     confidence: float = 1.0
@@ -83,7 +94,7 @@ def dedupe_key(
 
 
 def _jsonable(value: Any) -> Any:
-    if isinstance(value, uuid.UUID | date | Decimal):
+    if isinstance(value, uuid.UUID | date | Decimal | time):
         return str(value)
     return value
 
@@ -142,7 +153,7 @@ def create_transaction(
 ) -> Transaction:
     if draft.amount_minor <= 0:
         raise LedgerError("Amount must be greater than zero")
-    if draft.occurred_on > date.today() + timedelta(days=1):
+    if draft.occurred_on > local_today() + timedelta(days=1):
         raise LedgerError("Transaction date cannot be in the future")
 
     txn = Transaction(
@@ -156,10 +167,15 @@ def create_transaction(
         currency=draft.currency,
         quantity=draft.quantity,
         unit=draft.unit,
+        entered_quantity=draft.entered_quantity,
+        entered_unit=draft.entered_unit,
         product_id=draft.product_id,
         counterparty_id=draft.counterparty_id,
         category=draft.category,
         description=draft.description,
+        channel=draft.channel,
+        location=draft.location,
+        occurred_time=draft.occurred_time,
         source=draft.source,
         source_ref=draft.source_ref,
         client_ref=draft.client_ref,
@@ -173,6 +189,16 @@ def create_transaction(
     db.add(txn)
     db.flush()
     _record_event(db, txn, TransactionEventType.CREATED, actor)
+    if txn.status == TransactionStatus.CONFIRMED:
+        from app.services.product_metrics import emit_recorded
+
+        emit_recorded(
+            db,
+            txn.business_id,
+            user_id=actor,
+            source=txn.source.value if txn.source else None,
+            properties={"transaction_id": str(txn.id)},
+        )
     return txn
 
 
@@ -224,6 +250,15 @@ def confirm_transaction(db: Session, txn: Transaction, actor: uuid.UUID | None) 
         TransactionEventType.CONFIRMED,
         actor,
         {"status": [TransactionStatus.PROVISIONAL.value, TransactionStatus.CONFIRMED.value]},
+    )
+    from app.services.product_metrics import emit_recorded
+
+    emit_recorded(
+        db,
+        txn.business_id,
+        user_id=actor,
+        source="confirm",
+        properties={"transaction_id": str(txn.id)},
     )
     return txn
 

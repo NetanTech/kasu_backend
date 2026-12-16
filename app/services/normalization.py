@@ -30,6 +30,47 @@ def normalize_key(text: str) -> str:
     return _WS.sub(" ", text).strip()
 
 
+# Words merchants actually write for how a sale happened, mapped to one canonical channel.
+_CHANNEL_ALIASES = {
+    "walk in": "walk_in",
+    "in store": "walk_in",
+    "instore": "walk_in",
+    "shop": "walk_in",
+    "store": "walk_in",
+    "counter": "walk_in",
+    "wa": "whatsapp",
+    "whats app": "whatsapp",
+    "whatsapp": "whatsapp",
+    "ig": "instagram",
+    "insta": "instagram",
+    "instagram": "instagram",
+    "telephone": "phone",
+    "call": "phone",
+    "website": "online",
+    "web": "online",
+    "online": "online",
+    "dispatch": "delivery",
+    "delivery": "delivery",
+}
+
+
+def normalize_channel(text: str | None) -> str | None:
+    """'Walk-in' or 'in store' -> walk_in. Unlisted channels keep their normalized name."""
+    if text is None:
+        return None
+    key = normalize_key(text)
+    if not key:
+        return None
+    return _CHANNEL_ALIASES.get(key, key.replace(" ", "_"))[:100]
+
+
+def normalize_location(text: str | None) -> str | None:
+    """Trim and collapse spaces. Spelling is kept as typed; analytics groups case-insensitively."""
+    if text is None:
+        return None
+    return _WS.sub(" ", text).strip()[:100] or None
+
+
 def similarity(a: str, b: str) -> float:
     return SequenceMatcher(None, normalize_key(a), normalize_key(b)).ratio()
 

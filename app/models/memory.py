@@ -1,8 +1,9 @@
 """Business Memory entities: products and counterparties, with alias-based resolution (PRD §8–9)."""
 
 import uuid
+from decimal import Decimal
 
-from sqlalchemy import ForeignKey, String, UniqueConstraint
+from sqlalchemy import ForeignKey, Numeric, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.db import Base
@@ -23,6 +24,20 @@ class Product(UUIDPk, CreatedAt, Base):
     aliases: Mapped[list["ProductAlias"]] = relationship(
         back_populates="product", cascade="all, delete-orphan"
     )
+
+
+class ProductUnit(UUIDPk, CreatedAt, Base):
+    """A pack size for a product: '1 {unit} = {factor} {base unit}' (e.g. 1 bag = 50 kg)."""
+
+    __tablename__ = "product_units"
+    __table_args__ = (UniqueConstraint("product_id", "unit"),)
+
+    business_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("businesses.id", ondelete="CASCADE"), index=True
+    )
+    product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"))
+    unit: Mapped[str] = mapped_column(String(50))
+    factor: Mapped[Decimal] = mapped_column(Numeric(18, 6))
 
 
 class ProductAlias(UUIDPk, CreatedAt, Base):

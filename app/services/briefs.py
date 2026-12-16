@@ -18,13 +18,13 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
-from zoneinfo import ZoneInfo
 
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy import exists, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.clock import local_today
 from app.core.config import get_settings
 from app.models import Business, BusinessMember, Notification, Transaction, WeeklyBrief
 from app.models.base import utcnow
@@ -38,10 +38,6 @@ from app.models.enums import (
 from app.services.reports import weekly_brief
 
 log = logging.getLogger("kasu.briefs")
-
-
-def local_today() -> date:
-    return datetime.now(ZoneInfo(get_settings().brief_timezone)).date()
 
 
 def last_completed_week_end(today: date) -> date:

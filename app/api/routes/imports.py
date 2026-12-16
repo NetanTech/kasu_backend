@@ -8,7 +8,7 @@ from app.api.deps import BusinessContext, get_business, require
 from app.core.config import get_settings
 from app.core.db import get_db
 from app.models import ImportBatch, ImportRow
-from app.models.enums import Permission, TransactionKind
+from app.models.enums import AnalyticsEventName, ImportRowStatus, Permission, TransactionKind
 from app.schemas.imports import (
     CommitIn,
     ImportDetailOut,
@@ -17,9 +17,11 @@ from app.schemas.imports import (
     RemapIn,
     RowUpdateIn,
 )
+from app.services.billing import require_transactions
 from app.services.imports import service
 from app.services.imports.detect import FIELDS
 from app.services.imports.reader import UnsupportedFile
+from app.services.product_metrics import emit_once
 
 router = APIRouter(prefix="/businesses/{business_id}/imports", tags=["imports"])
 
@@ -155,10 +157,32 @@ def commit(
 ) -> ImportBatch:
     batch = _get(db, ctx, import_id)
     body = body or CommitIn()
+    # Count the rows commit_import is about to write (see its rules), before writing any.
+    keep = body.keep_unreviewed_as_provisional
+    pending = sum(
+        1
+        for row in batch.rows
+        if row.status == ImportRowStatus.READY
+        or (
+            row.status == ImportRowStatus.NEEDS_REVIEW
+            and keep
+            and not any(issue["blocking"] for issue in row.issues)
+        )
+    )
+    require_transactions(db, ctx.id, pending)
     try:
         service.commit_import(
             db, ctx.business, batch, ctx.user.id, body.keep_unreviewed_as_provisional
         )
+        if pending:
+            emit_once(
+                db,
+                ctx.id,
+                AnalyticsEventName.FIRST_IMPORT,
+                user_id=ctx.user.id,
+                source="import_commit",
+                properties={"import_id": str(batch.id), "rows": pending},
+            )
         db.commit()
     except service.ImportError_ as exc:
         db.rollback()

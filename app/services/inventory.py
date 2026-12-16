@@ -60,7 +60,7 @@ class ProductStock:
             and self.as_of is not None
             and (self.as_of - self.last_counted).days <= COUNT_FRESH_DAYS
         )
-        return "counted" if fresh and self.unrecorded_qty == 0 else "estimated"
+        return "known" if fresh and self.unrecorded_qty == 0 else "estimated"
 
     def as_dict(self) -> dict:
         return {
@@ -83,7 +83,7 @@ class ProductStock:
             "last_sale": self.last_sale,
             "last_purchase": self.last_purchase,
             "last_counted_on": self.last_counted,
-            # "counted" = anchored on a physical count within COUNT_FRESH_DAYS, then adjusted
+            # "known" = anchored on a physical count within COUNT_FRESH_DAYS, then adjusted
             # by recorded sales/purchases since; "estimated" = derived from records only.
             "stock_basis": self.stock_basis,
             "sold_beyond_recorded_stock": str(self.unrecorded_qty),
@@ -211,7 +211,7 @@ def inventory_from(
     conf = Confidence()
     for i in items:
         i.as_of = as_of
-    uncounted = [i for i in items if i.stock_basis != "counted"]
+    uncounted = [i for i in items if i.stock_basis != "known"]
     if uncounted:
         conf.reasons.append(
             f"Stock for {len(uncounted)} of {len(items)} product(s) is estimated from recorded "
@@ -258,14 +258,14 @@ def inventory_from(
             # How many days current stock lasts at the window's cost-of-sales pace.
             "days_of_inventory": str(days_of_inventory) if days_of_inventory else None,
             "products_tracked": len(items),
-            "products_counted_recently": sum(1 for i in items if i.stock_basis == "counted"),
+            "products_counted_recently": sum(1 for i in items if i.stock_basis == "known"),
             # Fast-moving products without a recent count: the ones most worth counting.
             "count_suggested": [
-                i.name for i in items if i.movement == "fast" and i.stock_basis != "counted"
+                i.name for i in items if i.movement == "fast" and i.stock_basis != "known"
             ],
             "by_status": dict(counts),
-            "basis": "counted"
-            if items and all(i.stock_basis == "counted" for i in items)
+            "basis": "known"
+            if items and all(i.stock_basis == "known" for i in items)
             else "estimated",
         },
         "products": [i.as_dict() for i in items],

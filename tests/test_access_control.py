@@ -15,11 +15,15 @@ _PARAM = re.compile(r"\{(\w+)\}")
 
 
 def _business_routes() -> list[tuple[str, str]]:
-    """Every documented endpoint under a business, from the OpenAPI schema."""
+    """Every documented endpoint under a business, from the OpenAPI schema.
+
+    Partner routes are excluded: partners authenticate with an API key, not a team membership,
+    and test_partners covers their refusals.
+    """
     return [
         (method.upper(), path)
         for path, ops in app.openapi()["paths"].items()
-        if "{business_id}" in path
+        if "{business_id}" in path and not path.startswith("/v1/partner/")
         for method in sorted(ops)
     ]
 

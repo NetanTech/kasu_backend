@@ -12,6 +12,8 @@ from decimal import Decimal
 
 import pytest
 
+from app.services.analytics import BASIS_LABELS
+
 OCT = {"start": "2026-10-01", "end": "2026-10-31"}
 
 
@@ -184,8 +186,9 @@ def test_weekly_brief(shop):
     assert lines[0]["metric"] == "revenue" and lines[0]["evidence"]["revenue"] == "276000.00"
     stock = next(line for line in lines if "fastest-selling" in line["text"])
     assert "Rice" in stock["text"] or "Beans" in stock["text"]
-    # Stock from records alone is an estimate, never reported as high confidence.
-    assert stock["basis"] == "estimated" and stock["confidence"] != "high"
+    # Days of stock projects the sales pace forward (a forecast), and stock from records alone
+    # is never reported as high confidence.
+    assert stock["basis"] == "forecast" and stock["confidence"] != "high"
     assert b["text"].startswith("*Mama Nkechi Provisions: your week (25 Oct – 31 Oct)*")
     assert "Business Health Score" in b["text"]
     # At least one recommendation, each with the evidence and confidence behind it.
@@ -217,3 +220,65 @@ def test_empty_business_doesnt_crash(api):
     assert b["status"] == "insufficient_data"
     assert b["prompt"].startswith("No transactions were recorded this week.")
     assert api.get("/insights", params=OCT).json()["insights"] == []
+
+
+def _all_basis(node):
+    """Every `basis` value in a response, at any depth."""
+    if isinstance(node, dict):
+        if "basis" in node:
+            yield node["basis"]
+        for value in node.values():
+            yield from _all_basis(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _all_basis(value)
+
+
+def test_every_figure_carries_a_prd_label(shop):
+    """PRD §19: every figure is Known, Calculated, Estimated, Recommended or Forecast."""
+    _post(shop, "expense", 10_000, "2026-10-30", category="transport")
+    responses = [
+        shop.get("/analytics/overview", params=OCT).json(),
+        shop.get("/insights", params=OCT).json(),
+        shop.get("/health-score", params=OCT).json(),
+        shop.get("/dashboard", params=OCT).json(),
+        shop.get("/brief", params={"week_ending": "2026-10-31"}).json(),
+    ]
+    seen = set()
+    for body in responses:
+        labels = set(_all_basis(body))
+        # None is allowed only for health dimensions that were skipped (nothing to label).
+        assert labels <= set(BASIS_LABELS) | {None}, labels
+        seen |= labels
+    assert {"known", "calculated", "estimated", "forecast"} <= seen
+
+
+def test_insight_labels_follow_what_the_figures_are_built_from(shop):
+    o = shop.get("/analytics/overview", params=OCT).json()
+    by_code = {i["code"]: i for i in shop.get("/insights", params=OCT).json()["insights"]}
+
+    # Profit-based findings inherit the profit label, so an estimate is never shown as calculated.
+    assert by_code["withdrawals_exceed_profit"]["basis"] == o["net_profit"]["basis"]
+    assert by_code["revenue_down"]["basis"] == "calculated"
+    assert by_code["dormant_customers"]["basis"] == "estimated"
+    # "Beans may run out in N days" is a projection of the sales pace.
+    assert by_code["low_stock"]["basis"] == "forecast"
+    assert by_code["dead_stock"]["basis"] == "estimated"
+
+    # The recommendation itself is always labelled as a recommendation.
+    for insight in by_code.values():
+        expected = "recommended" if insight["recommendation"] else None
+        assert insight["recommendation_basis"] == expected
+
+
+def test_health_score_labels_each_dimension_and_the_total(shop):
+    h = shop.get("/health-score", params=OCT).json()
+    dims = {d["key"]: d for d in h["dimensions"]}
+    assert dims["revenue"]["basis"] == "calculated"
+    assert dims["profitability"]["basis"] == "calculated"
+    # Beans and rice were never counted, so the inventory dimension rests on estimates.
+    assert dims["inventory"]["basis"] == "estimated"
+    # A skipped dimension has no figure, so it carries no label.
+    assert dims["inflation_resilience"]["basis"] is None
+    # The total is only as firm as its least certain input.
+    assert h["basis"] == "estimated"

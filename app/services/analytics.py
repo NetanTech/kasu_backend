@@ -26,12 +26,21 @@ from typing import Literal
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Counterparty, Product, StockCount, Transaction
+from app.models import Business, Counterparty, Product, StockCount, Transaction
 from app.models.enums import Settlement, TransactionKind, TransactionStatus
 from app.services.normalization import from_minor
 
 K = TransactionKind
-Basis = Literal["calculated", "estimated"]
+# Every figure we return carries one of these labels (PRD §19):
+#   known       - a recorded amount or physical count, summed or taken as-is, no assumptions
+#   calculated  - derived by a formula from known figures with complete data (profit, margins,
+#                 percentage changes, cash flow)
+#   estimated   - derived using an assumption that fills a gap (cost from purchases, stock from
+#                 records alone, a heuristic such as "dormant")
+#   recommended - a suggested action, never a fact
+#   forecast    - a projection of future values (e.g. days of stock left at the current pace)
+Basis = Literal["known", "calculated", "estimated", "recommended", "forecast"]
+BASIS_LABELS: tuple[str, ...] = ("known", "calculated", "estimated", "recommended", "forecast")
 Granularity = Literal["day", "week", "month"]
 Level = Literal["high", "medium", "low"]
 
@@ -458,6 +467,99 @@ def receivables_payables(view: LedgerView, end: date) -> tuple[Decimal, Decimal]
     return max(recv, Decimal(0)), max(pay, Decimal(0))
 
 
+def cash_effect_minor(t: Transaction) -> Decimal:
+    """Signed cash movement for one transaction. Positive = into the business."""
+    amt = Decimal(t.amount_minor)
+    paid = t.settlement == Settlement.PAID
+    match t.kind:
+        case K.SALE | K.OTHER_INCOME if paid:
+            return amt
+        case K.OWNER_CONTRIBUTION | K.CUSTOMER_PAYMENT:
+            return amt
+        case K.PURCHASE | K.EXPENSE if paid:
+            return -amt
+        case K.PERSONAL_EXPENSE | K.OWNER_WITHDRAWAL | K.SUPPLIER_PAYMENT:
+            return -amt
+        case _:
+            return Decimal(0)
+
+
+def cash_at(
+    view: LedgerView,
+    as_of_day: date,
+    opening_cash_minor: int,
+    opening_cash_as_of: date | None,
+) -> Decimal:
+    """Cash on hand at the end of `as_of_day` (opening + ledger cash moves through that day)."""
+    total = Decimal(opening_cash_minor)
+    for t in view.txns:
+        if t.occurred_on > as_of_day:
+            continue
+        if opening_cash_as_of is not None and t.occurred_on < opening_cash_as_of:
+            continue
+        total += cash_effect_minor(t)
+    return total
+
+
+def _opening_for_business(view: LedgerView) -> tuple[int, date | None]:
+    biz = view.db.get(Business, view.business_id)
+    if biz is None:
+        return 0, None
+    return biz.opening_cash_minor, biz.opening_cash_as_of
+
+
+def cash_bridge(
+    view: LedgerView,
+    start: date,
+    end: date,
+    cur: Totals,
+    p: Profit,
+    opening_cash_minor: int,
+    opening_cash_as_of: date | None,
+) -> dict:
+    """PRD §11 / D5: profit adjusted to cash, with a mandatory unexplained difference."""
+    day_before = start - timedelta(days=1)
+    opening = cash_at(view, day_before, opening_cash_minor, opening_cash_as_of)
+    closing = cash_at(view, end, opening_cash_minor, opening_cash_as_of)
+
+    recv_end, pay_end = receivables_payables(view, end)
+    recv_start, pay_start = receivables_payables(view, day_before)
+    recv_inc = recv_end - recv_start
+    pay_inc = pay_end - pay_start
+
+    # Purchases beyond COGS (and stock loss when it is booked against profit).
+    stock_inc = cur.purchases - p.cogs - p.stock_loss
+    withdrawals = cur.personal + cur.withdrawals
+    capital = cur.contributions
+    # No loan or equipment kinds yet; keep the D5 lines at zero until those exist.
+    loan_repaid = Decimal(0)
+    equipment = Decimal(0)
+
+    # closing = opening + profit - stock_inc - recv_inc + pay_inc - loan - withdrawals
+    #           + capital - equipment + unexplained
+    explained = (
+        p.net - stock_inc - recv_inc + pay_inc - loan_repaid - withdrawals + capital - equipment
+    )
+    unexplained = (closing - opening) - explained
+
+    opening_basis: Basis = (
+        "known" if opening_cash_minor or opening_cash_as_of is not None else "calculated"
+    )
+    return {
+        "opening_cash": _m(opening, opening_basis).as_dict(),
+        "net_profit": _m(p.net, p.basis).as_dict(),
+        "stock_value_increase": _m(stock_inc, p.basis).as_dict(),
+        "customer_debt_increase": _m(recv_inc, "known").as_dict(),
+        "supplier_debt_increase": _m(pay_inc, "known").as_dict(),
+        "loan_principal_repaid": _m(loan_repaid, "known").as_dict(),
+        "owner_withdrawals": _m(withdrawals, "known").as_dict(),
+        "owner_capital": _m(capital, "known").as_dict(),
+        "equipment_purchases": _m(equipment, "known").as_dict(),
+        "unexplained_difference": _m(unexplained, "calculated").as_dict(),
+        "closing_cash": _m(closing, "calculated").as_dict(),
+    }
+
+
 # --------------------------------------------------------------------------- overview
 
 
@@ -470,11 +572,32 @@ def overview_from(view: LedgerView, start: date, end: date) -> dict:
     p = profit(cur, conf)
     pp = profit(prev)
     recv, pay = receivables_payables(view, end)
+    opening_minor, opening_as_of = _opening_for_business(view)
+    bridge = cash_bridge(view, start, end, cur, p, opening_minor, opening_as_of)
+    closing_cash = cash_at(view, end, opening_minor, opening_as_of)
 
     if cur.count == 0:
         conf.lower("low", "No transactions recorded in this period.")
     elif cur.count < 10:
         conf.lower("medium", f"Only {cur.count} transactions in this period.")
+
+    if (
+        opening_minor == 0
+        and opening_as_of is None
+        and any(cash_effect_minor(t) for t in view.txns)
+    ):
+        conf.lower(
+            "medium",
+            "Opening cash wasn't set, so the cash balance assumes you started at ₦0.",
+        )
+
+    unexplained = Decimal(bridge["unexplained_difference"]["value"])
+    if unexplained != 0:
+        conf.lower(
+            "medium",
+            f"Cash and the profit bridge differ by ₦{unexplained:,.2f}. That unexplained "
+            "difference is money the ledger can't yet place.",
+        )
 
     prov_count, prov_amount = view.provisional_in(start, end)
     if prov_count:
@@ -490,22 +613,29 @@ def overview_from(view: LedgerView, start: date, end: date) -> dict:
     return {
         "period": {"start": start, "end": end},
         "previous_period": {"start": prev_start, "end": prev_end},
-        "revenue": _m(cur.revenue).as_dict(),
+        "revenue": _m(cur.revenue, "known").as_dict(),
         "cost_of_goods_sold": {**_m(p.cogs, p.basis).as_dict(), "method": p.method},
         "gross_profit": _m(p.gross, p.basis).as_dict(),
         "gross_margin_pct": pct(p.gross, cur.revenue),
-        "operating_expenses": _m(cur.opex).as_dict(),
-        "other_income": _m(cur.other_income).as_dict(),
-        "stock_loss": _m(p.stock_loss).as_dict(),
+        "gross_margin_basis": p.basis,
+        "operating_expenses": _m(cur.opex, "known").as_dict(),
+        "other_income": _m(cur.other_income, "known").as_dict(),
+        "stock_loss": _m(p.stock_loss, "calculated").as_dict(),
         "net_profit": _m(p.net, p.basis).as_dict(),
-        "cash_in": _m(cur.cash_in).as_dict(),
-        "cash_out": _m(cur.cash_out).as_dict(),
-        "net_cash_flow": _m(cur.cash_in - cur.cash_out).as_dict(),
-        "receivables": _m(recv).as_dict(),
-        "payables": _m(pay).as_dict(),
-        "personal_expenses": _m(cur.personal).as_dict(),
-        "owner_withdrawals": _m(cur.withdrawals).as_dict(),
-        "owner_contributions": _m(cur.contributions).as_dict(),
+        "cash_in": _m(cur.cash_in, "known").as_dict(),
+        "cash_out": _m(cur.cash_out, "known").as_dict(),
+        "net_cash_flow": _m(cur.cash_in - cur.cash_out, "calculated").as_dict(),
+        "cash_balance": _m(closing_cash, "calculated").as_dict(),
+        "opening_cash": {
+            **_m(opening_minor, "known").as_dict(),
+            "as_of": opening_as_of,
+        },
+        "cash_bridge": bridge,
+        "receivables": _m(recv, "known").as_dict(),
+        "payables": _m(pay, "known").as_dict(),
+        "personal_expenses": _m(cur.personal, "known").as_dict(),
+        "owner_withdrawals": _m(cur.withdrawals, "known").as_dict(),
+        "owner_contributions": _m(cur.contributions, "known").as_dict(),
         # PRD §12: profit generated vs. money taken out for personal use.
         "retained_in_business": _m(p.net - withdrawn, p.basis).as_dict(),
         "previous": {

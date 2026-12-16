@@ -45,7 +45,7 @@ def test_count_reveals_missing_stock_and_reduces_profit(api):
     rice = _stock(api, "Rice")
     assert rice["estimated_on_hand"] == "3.0000"
     assert rice["last_counted_on"] == "2026-10-10"
-    assert rice["stock_basis"] == "counted"
+    assert rice["stock_basis"] == "known"
 
     loss = next(
         i for i in api.get("/insights", params=OCT).json()["insights"] if i["code"] == "stock_loss"

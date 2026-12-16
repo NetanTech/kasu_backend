@@ -5,14 +5,21 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.api.deps import BusinessContext, require
+from app.core.clock import local_today
 from app.core.db import get_db
-from app.models.enums import Permission
+from app.models.enums import AnalyticsEventName, Permission
 from app.services import analytics
+from app.services.anomalies import anomalies_from
+from app.services.billing import require_feature
 from app.services.customers import customers_from
-from app.services.data_quality import data_quality
+from app.services.data_quality import data_quality, utc_today
+from app.services.forecasting import forecast_from
+from app.services.inflation import inflation_from, input_inflation_from
 from app.services.intelligence import build_snapshot, health_from, insights_from
 from app.services.inventory import inventory_from
+from app.services.product_metrics import emit_once
 from app.services.reports import dashboard, public, weekly_brief
+from app.services.sales_mix import sales_mix_from
 
 router = APIRouter(prefix="/businesses/{business_id}/analytics", tags=["analytics"])
 intel_router = APIRouter(prefix="/businesses/{business_id}", tags=["intelligence"])
@@ -22,13 +29,33 @@ MAX_RANGE_DAYS = 366 * 3
 
 def _range(start: date | None, end: date | None) -> tuple[date, date]:
     """Default: the current calendar month to date."""
-    end = end or date.today()
+    end = end or local_today()
     start = start or end.replace(day=1)
     if start > end:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "start must be before end")
     if end - start > timedelta(days=MAX_RANGE_DAYS):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Date range is too long")
     return start, end
+
+
+@router.get("/inflation")
+def inflation_view(
+    start: date | None = None,
+    end: date | None = None,
+    include_provisional: bool = False,
+    ctx: BusinessContext = Depends(require(Permission.VIEW_FINANCIALS)),
+    db: Session = Depends(get_db),
+) -> dict:
+    """CPI real revenue growth plus this business's paid input-cost inflation (PRD §13).
+    CPI is available only when both months are loaded; input costs need purchases of the same
+    products in both periods."""
+    s, e = _range(start, end)
+    o = analytics.overview(db, ctx.id, s, e)
+    view = analytics.LedgerView(db, ctx.id, e, include_provisional)
+    return {
+        **inflation_from(db, o["change_vs_previous_pct"]["revenue"], s, e),
+        "input_costs": input_inflation_from(view, s, e),
+    }
 
 
 @router.get("/overview")
@@ -57,7 +84,7 @@ def trends(
     db: Session = Depends(get_db),
 ) -> dict:
     if start is None:
-        end = end or date.today()
+        end = end or local_today()
         start = (end.replace(day=1) - timedelta(days=150)).replace(day=1)  # ~6 months
     s, e = _range(start, end)
     if granularity == "day" and (e - s).days > 120:
@@ -108,7 +135,7 @@ def inventory(
     db: Session = Depends(get_db),
 ) -> dict:
     """Estimated stock, days of stock left, fast/slow/dead stock and reorder suggestions."""
-    as_of = as_of or date.today()
+    as_of = as_of or local_today()
     view = analytics.LedgerView(db, ctx.id, as_of)
     return {"currency": ctx.business.currency, **public(inventory_from(view, as_of, window_days))}
 
@@ -135,9 +162,55 @@ def data_quality_view(
 ) -> dict:
     """How clean this business's records are: unresolved and unconfirmed records, and how
     often critical fields had to be corrected. Default: the last 90 days."""
-    end = end or date.today()
+    end = end or utc_today()
     s, e = _range(start or end - timedelta(days=89), end)
     return data_quality(db, ctx.id, s, e)
+
+
+@router.get("/sales-mix")
+def sales_mix(
+    start: date | None = None,
+    end: date | None = None,
+    include_provisional: bool = False,
+    ctx: BusinessContext = Depends(require(Permission.VIEW_FINANCIALS)),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Where and when sales happen: by channel, location, hour of day and weekday (PRD §10.2)."""
+    s, e = _range(start, end)
+    view = analytics.LedgerView(db, ctx.id, e, include_provisional)
+    return {"currency": ctx.business.currency, **sales_mix_from(view, s, e)}
+
+
+@router.get("/forecast")
+def forecast(
+    as_of: date | None = None,
+    horizon_months: int = Query(default=3, ge=1, le=6),
+    include_provisional: bool = False,
+    ctx: BusinessContext = Depends(require(Permission.VIEW_FINANCIALS)),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Revenue trend and stock run-out, as ranges labelled Forecast (PRD §24). Only past data
+    is used; each part says when it declined and why."""
+    require_feature(db, ctx.id, "forecasts")
+    as_of = as_of or local_today()
+    view = analytics.LedgerView(db, ctx.id, as_of, include_provisional)
+    return {"currency": ctx.business.currency, **forecast_from(view, as_of, horizon_months)}
+
+
+@router.get("/anomalies")
+def anomalies(
+    start: date | None = None,
+    end: date | None = None,
+    include_provisional: bool = False,
+    ctx: BusinessContext = Depends(require(Permission.VIEW_FINANCIALS)),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Sales and expense categories that moved far from the business's own history (PRD §10.4).
+    Each flag carries its evidence and a confidence level; thin history gets no flags."""
+    require_feature(db, ctx.id, "anomalies")
+    s, e = _range(start, end)
+    view = analytics.LedgerView(db, ctx.id, e, include_provisional)
+    return {"currency": ctx.business.currency, **anomalies_from(view, s, e)}
 
 
 # ------------------------------------------------------------------ intelligence
@@ -154,6 +227,8 @@ def insights(
     """Alerts and recommendations: what happened, why, evidence, what to consider."""
     s, e = _range(start, end)
     snap = build_snapshot(analytics.LedgerView(db, ctx.id, e, include_provisional), s, e)
+    emit_once(db, ctx.id, AnalyticsEventName.FIRST_QUESTION, user_id=ctx.user.id, source="insights")
+    db.commit()
     return {
         "period": {"start": s, "end": e},
         "insights": [i.as_dict() for i in insights_from(snap)],
@@ -184,7 +259,7 @@ def brief(
     return {
         "currency": ctx.business.currency,
         **weekly_brief(
-            db, ctx.id, ctx.business.name, week_ending or date.today(), include_provisional
+            db, ctx.id, ctx.business.name, week_ending or local_today(), include_provisional
         ),
     }
 
@@ -199,4 +274,8 @@ def dashboard_view(
 ) -> dict:
     """Everything the main dashboard needs in one call (PRD §21)."""
     s, e = _range(start, end)
+    emit_once(
+        db, ctx.id, AnalyticsEventName.FIRST_DASHBOARD, user_id=ctx.user.id, source="dashboard"
+    )
+    db.commit()
     return {"currency": ctx.business.currency, **dashboard(db, ctx.id, s, e, include_provisional)}

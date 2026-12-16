@@ -1,5 +1,6 @@
 import uuid
 from datetime import date
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func, or_, select
@@ -25,9 +26,18 @@ from app.schemas.transactions import (
     VoidIn,
 )
 from app.services import ledger
+from app.services.billing import require_transactions
 from app.services.classification import normalize_category
 from app.services.memory import resolve_counterparty, resolve_product
-from app.services.normalization import to_minor
+from app.services.normalization import normalize_channel, normalize_location, to_minor
+from app.services.sync import SyncConflict, apply_correct_with_sync, record_create
+from app.services.units import (
+    Entry,
+    UnitIssue,
+    canonical_entry,
+    canonical_unit,
+    split_product_phrase,
+)
 
 router = APIRouter(prefix="/businesses/{business_id}/transactions", tags=["transactions"])
 
@@ -83,6 +93,34 @@ def _check_product(db: Session, ctx: BusinessContext, product_id: uuid.UUID) -> 
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Unknown product_id")
 
 
+def _typed(updates: dict, field: str, entered, stored):
+    """The value the user typed: a correction if given, else what was typed before."""
+    if field in updates:
+        return updates[field]
+    return entered if entered is not None else stored
+
+
+def _entry(
+    db: Session, product: Product | None, quantity: Decimal | None, unit: str | None
+) -> Entry:
+    """Express the quantity in the product's canonical unit (PRD §9). If that needs a pack size
+    nobody has given yet, refuse and ask for it instead of guessing."""
+    try:
+        return canonical_entry(db, product, quantity, unit)
+    except UnitIssue as exc:
+        db.rollback()
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {
+                "message": str(exc),
+                "hint": (
+                    f"Define the pack size: POST /businesses/{product.business_id}"
+                    f"/products/{product.id}/units"
+                ),
+            },
+        ) from None
+
+
 @router.post("", response_model=TransactionOut, status_code=status.HTTP_201_CREATED)
 def create_transaction(
     body: TransactionCreate,
@@ -96,10 +134,14 @@ def create_transaction(
             response.status_code = status.HTTP_200_OK
             return _out(existing)
 
+    require_transactions(db, ctx.id, 1)  # a replayed client_ref above is not a new record
+
     product_id = body.product_id
+    quantity, unit = body.quantity, canonical_unit(body.unit)
     if product_id:
         _check_product(db, ctx, product_id)
     elif body.product_name:
+        phrase = split_product_phrase(body.product_name)
         res = resolve_product(db, ctx.id, body.product_name, force_new=body.product_is_new)
         if res.entity is None:
             raise HTTPException(
@@ -111,6 +153,13 @@ def create_transaction(
                 },
             )
         product_id = res.entity.id
+        # "50kg rice" or "one bag rice" says how much, unless the entry gives its own amount/unit.
+        if unit is None or unit == phrase.unit:
+            quantity = quantity if quantity is not None else phrase.quantity
+            unit = unit or phrase.unit
+
+    product = db.get(Product, product_id) if product_id else None
+    entry = _entry(db, product, quantity, unit)
 
     counterparty_id = None
     if body.counterparty_name:
@@ -130,17 +179,24 @@ def create_transaction(
         amount_minor=to_minor(body.amount),
         currency=ctx.business.currency,
         settlement=body.settlement,
-        quantity=body.quantity,
-        unit=body.unit,
+        quantity=entry.quantity,
+        unit=entry.unit,
+        entered_quantity=entry.entered_quantity,
+        entered_unit=entry.entered_unit,
         product_id=product_id,
         counterparty_id=counterparty_id,
         category=normalize_category(body.category),
         description=body.description,
+        channel=normalize_channel(body.channel),
+        location=normalize_location(body.location),
+        occurred_time=body.occurred_time,
         source=TransactionSource.MANUAL,
         client_ref=body.client_ref,
     )
     try:
         txn = ledger.create_transaction(db, ctx.id, draft, ctx.user.id)
+        if body.client_ref:
+            record_create(db, txn, client_ref=body.client_ref, actor_user_id=ctx.user.id)
         db.commit()
     except ledger.LedgerError as exc:
         db.rollback()
@@ -222,10 +278,16 @@ def correct_transaction(
     ctx: BusinessContext = Depends(require(Permission.RECORD)),
     db: Session = Depends(get_db),
 ) -> TransactionOut:
-    """Correct a transaction. The previous version is preserved in its event history."""
+    """Correct a transaction. The previous version is preserved in its event history.
+
+    With `base_version`, a stale client that changes material fields is held as needs_review
+    (D7) unless the actor is the owner, who wins. Query `GET .../sync` for status.
+    """
     txn = _get(db, ctx, transaction_id)
     updates = body.model_dump(exclude_unset=True)
     reason = updates.pop("reason", None)
+    client_ref = updates.pop("client_ref", None)
+    base_version = updates.pop("base_version", None)
     if "amount" in updates:
         amount = updates.pop("amount")
         if amount is None:
@@ -240,9 +302,51 @@ def correct_transaction(
         _check_product(db, ctx, updates["product_id"])
     if "category" in updates:
         updates["category"] = normalize_category(updates["category"])
+    if "channel" in updates:
+        updates["channel"] = normalize_channel(updates["channel"])
+    if "location" in updates:
+        updates["location"] = normalize_location(updates["location"])
+    if {"quantity", "unit", "product_id"} & updates.keys():
+        # Re-express the quantity from what was typed, so a corrected unit or product is costed
+        # correctly and the stored base quantity never goes stale.
+        if "product_id" not in updates:
+            product = txn.product
+        else:
+            product = db.get(Product, updates["product_id"]) if updates["product_id"] else None
+        typed_qty = _typed(updates, "quantity", txn.entered_quantity, txn.quantity)
+        typed_unit = _typed(updates, "unit", txn.entered_unit, txn.unit)
+        if "unit" in updates:
+            typed_unit = canonical_unit(updates["unit"])
+        entry = _entry(db, product, typed_qty, typed_unit)
+        updates.update(
+            quantity=entry.quantity,
+            unit=entry.unit,
+            entered_quantity=entry.entered_quantity,
+            entered_unit=entry.entered_unit,
+        )
     try:
-        ledger.correct_transaction(db, txn, updates, ctx.user.id, reason)
+        apply_correct_with_sync(
+            db,
+            txn,
+            updates,
+            actor_user_id=ctx.user.id,
+            role=ctx.role,
+            client_ref=client_ref,
+            base_version=base_version,
+            reason=reason,
+        )
         db.commit()
+    except SyncConflict as exc:
+        db.commit()  # persist the needs_review row
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {
+                "message": str(exc),
+                "sync_operation_id": str(exc.operation.id),
+                "status": exc.operation.status.value,
+                "notice": exc.operation.notice,
+            },
+        ) from None
     except ledger.LedgerError as exc:
         db.rollback()
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from None
