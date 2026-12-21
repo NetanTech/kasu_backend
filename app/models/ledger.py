@@ -1,8 +1,8 @@
 """The ledger.
 
-`transactions` holds the *current* state of each transaction (a projection).
-`transaction_events` is append-only and records every create/correct/confirm/void with a full
-snapshot, so history is never silently overwritten and the ledger can be rebuilt (PRD §20).
+A recorded transaction is never rewritten. A correction marks the old row `reversed`, appends a
+reversing entry, and appends a replacement with the corrected values (D7). `transaction_events`
+is append-only and records every create/correct/confirm/void with a full snapshot (PRD §20).
 """
 
 import uuid
@@ -88,6 +88,16 @@ class Transaction(UUIDPk, CreatedAt, Base):
     version: Mapped[int] = mapped_column(Integer, default=1)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
+    # Correction chain (D7). Amounts on a reversed row are never edited.
+    reverses_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("transactions.id", ondelete="SET NULL"), index=True
+    )
+    replaces_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("transactions.id", ondelete="SET NULL"), index=True
+    )
+    replaced_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("transactions.id", ondelete="SET NULL"), index=True
+    )
 
     product: Mapped[Product | None] = relationship()
     counterparty: Mapped[Counterparty | None] = relationship()

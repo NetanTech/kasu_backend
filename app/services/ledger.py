@@ -14,6 +14,7 @@ from app.core.clock import local_today
 from app.models import Transaction, TransactionEvent
 from app.models.base import utcnow
 from app.models.enums import (
+    LIVE_STATUSES,
     Settlement,
     TransactionEventType,
     TransactionKind,
@@ -41,7 +42,17 @@ CORRECTABLE_FIELDS = (
     "occurred_time",
 )
 
-SNAPSHOT_FIELDS = (*CORRECTABLE_FIELDS, "status", "currency", "confidence", "source", "source_ref")
+SNAPSHOT_FIELDS = (
+    *CORRECTABLE_FIELDS,
+    "status",
+    "currency",
+    "confidence",
+    "source",
+    "source_ref",
+    "reverses_id",
+    "replaces_id",
+    "replaced_by_id",
+)
 
 
 class LedgerError(Exception):
@@ -125,14 +136,29 @@ def _record_event(
     return event
 
 
+def live_transaction(db: Session, txn: Transaction) -> Transaction:
+    """Follow a correction chain to the row that currently counts."""
+    seen: set[uuid.UUID] = set()
+    while txn.status == TransactionStatus.REVERSED and txn.replaced_by_id:
+        if txn.id in seen:
+            break
+        seen.add(txn.id)
+        nxt = db.get(Transaction, txn.replaced_by_id)
+        if nxt is None:
+            break
+        txn = nxt
+    return txn
+
+
 def find_existing_by_client_ref(
     db: Session, business_id: uuid.UUID, client_ref: str
 ) -> Transaction | None:
-    return db.scalar(
+    found = db.scalar(
         select(Transaction).where(
             Transaction.business_id == business_id, Transaction.client_ref == client_ref
         )
     )
+    return live_transaction(db, found) if found else None
 
 
 def find_duplicates(
@@ -141,9 +167,12 @@ def find_duplicates(
     stmt = select(Transaction).where(
         Transaction.business_id == business_id,
         Transaction.dedupe_key == key,
-        Transaction.status != TransactionStatus.VOIDED,
+        Transaction.status.in_(LIVE_STATUSES),
     )
     if exclude_id:
+        live = db.get(Transaction, exclude_id)
+        if live is not None:
+            exclude_id = live_transaction(db, live).id
         stmt = stmt.where(Transaction.id != exclude_id)
     return list(db.scalars(stmt))
 
@@ -202,6 +231,47 @@ def create_transaction(
     return txn
 
 
+def _clone(
+    source: Transaction,
+    *,
+    status: TransactionStatus,
+    version: int,
+    actor: uuid.UUID | None,
+    reverses_id: uuid.UUID | None = None,
+    replaces_id: uuid.UUID | None = None,
+) -> Transaction:
+    return Transaction(
+        id=uuid.uuid4(),
+        business_id=source.business_id,
+        kind=source.kind,
+        status=status,
+        settlement=source.settlement,
+        occurred_on=source.occurred_on,
+        amount_minor=source.amount_minor,
+        currency=source.currency,
+        quantity=source.quantity,
+        unit=source.unit,
+        entered_quantity=source.entered_quantity,
+        entered_unit=source.entered_unit,
+        product_id=source.product_id,
+        counterparty_id=source.counterparty_id,
+        category=source.category,
+        description=source.description,
+        channel=source.channel,
+        location=source.location,
+        occurred_time=source.occurred_time,
+        source=source.source,
+        source_ref=source.source_ref,
+        client_ref=None,
+        confidence=source.confidence,
+        dedupe_key=source.dedupe_key,
+        version=version,
+        created_by=actor,
+        reverses_id=reverses_id,
+        replaces_id=replaces_id,
+    )
+
+
 def correct_transaction(
     db: Session,
     txn: Transaction,
@@ -209,35 +279,77 @@ def correct_transaction(
     actor: uuid.UUID | None,
     reason: str | None = None,
 ) -> Transaction:
+    """Cancel the live row with a reversing entry and append the corrected replacement.
+
+    The original amounts are left as recorded. Readers follow `replaced_by_id` to the live row.
+    """
+    txn = live_transaction(db, txn)
     if txn.status == TransactionStatus.VOIDED:
         raise LedgerError("A voided transaction cannot be corrected")
+    if txn.status == TransactionStatus.REVERSAL:
+        raise LedgerError("A reversing entry cannot be corrected")
+    if txn.status not in LIVE_STATUSES:
+        raise LedgerError("Only a live transaction can be corrected")
     unknown = set(updates) - set(CORRECTABLE_FIELDS)
     if unknown:
         raise LedgerError(f"Fields cannot be corrected: {', '.join(sorted(unknown))}")
     if "amount_minor" in updates and updates["amount_minor"] <= 0:
         raise LedgerError("Amount must be greater than zero")
+    if "occurred_on" in updates and updates["occurred_on"] > local_today() + timedelta(days=1):
+        raise LedgerError("Transaction date cannot be in the future")
 
     changes: dict[str, list[Any]] = {}
     for name, new in updates.items():
         old = getattr(txn, name)
         if old != new:
             changes[name] = [_jsonable(old), _jsonable(new)]
-            setattr(txn, name, new)
     if not changes:
         return txn
 
-    txn.dedupe_key = dedupe_key(
-        txn.kind, txn.occurred_on, txn.amount_minor, txn.product_id, txn.description
+    next_version = txn.version + 1
+    reversal = _clone(
+        txn,
+        status=TransactionStatus.REVERSAL,
+        version=1,
+        actor=actor,
+        reverses_id=txn.id,
+    )
+    replacement = _clone(
+        txn,
+        status=txn.status,
+        version=next_version,
+        actor=actor,
+        replaces_id=txn.id,
+    )
+    for name, new in updates.items():
+        setattr(replacement, name, new)
+    replacement.dedupe_key = dedupe_key(
+        replacement.kind,
+        replacement.occurred_on,
+        replacement.amount_minor,
+        replacement.product_id,
+        replacement.description,
     )
     # A human correcting a record is the strongest signal we have.
-    txn.confidence = 1.0
-    txn.version += 1
+    replacement.confidence = 1.0
+
+    db.add(reversal)
+    db.add(replacement)
+    db.flush()
+
+    # Pointers only. The recorded amounts on the old row stay as they were.
+    txn.status = TransactionStatus.REVERSED
+    txn.replaced_by_id = replacement.id
+    txn.version = next_version
     txn.updated_at = utcnow()
     _record_event(db, txn, TransactionEventType.CORRECTED, actor, changes, reason)
-    return txn
+    _record_event(db, reversal, TransactionEventType.CREATED, actor)
+    _record_event(db, replacement, TransactionEventType.CREATED, actor, reason=reason)
+    return replacement
 
 
 def confirm_transaction(db: Session, txn: Transaction, actor: uuid.UUID | None) -> Transaction:
+    txn = live_transaction(db, txn)
     if txn.status != TransactionStatus.PROVISIONAL:
         raise LedgerError("Only provisional transactions can be confirmed")
     txn.status = TransactionStatus.CONFIRMED
@@ -266,6 +378,9 @@ def confirm_transaction(db: Session, txn: Transaction, actor: uuid.UUID | None) 
 def void_transaction(
     db: Session, txn: Transaction, actor: uuid.UUID | None, reason: str | None = None
 ) -> Transaction:
+    txn = live_transaction(db, txn)
+    if txn.status == TransactionStatus.REVERSAL:
+        raise LedgerError("A reversing entry cannot be voided")
     if txn.status == TransactionStatus.VOIDED:
         raise LedgerError("Transaction is already voided")
     old = txn.status
@@ -281,3 +396,48 @@ def void_transaction(
         reason,
     )
     return txn
+
+
+def correction_history(db: Session, txn: Transaction) -> list[TransactionEvent]:
+    """Created, corrected, confirmed and voided events for one logical record.
+
+    Reversing entries stay on their own rows. The public history follows the correction chain
+    so a reader who kept the first id still sees every correction.
+    """
+    if txn.reverses_id:
+        original = db.get(Transaction, txn.reverses_id)
+        if original is not None:
+            txn = original
+    root = txn
+    seen: set[uuid.UUID] = set()
+    while root.replaces_id and root.id not in seen:
+        seen.add(root.id)
+        parent = db.get(Transaction, root.replaces_id)
+        if parent is None:
+            break
+        root = parent
+
+    ids: list[uuid.UUID] = []
+    cursor: Transaction | None = root
+    seen.clear()
+    while cursor is not None and cursor.id not in seen:
+        seen.add(cursor.id)
+        ids.append(cursor.id)
+        cursor = db.get(Transaction, cursor.replaced_by_id) if cursor.replaced_by_id else None
+
+    events = list(
+        db.scalars(
+            select(TransactionEvent)
+            .where(TransactionEvent.transaction_id.in_(ids))
+            .order_by(TransactionEvent.created_at, TransactionEvent.version)
+        )
+    )
+    kept: list[TransactionEvent] = []
+    for event in events:
+        created_on_root = (
+            event.transaction_id == root.id and event.event_type == TransactionEventType.CREATED
+        )
+        if created_on_root or event.event_type != TransactionEventType.CREATED:
+            kept.append(event)
+    return kept
+

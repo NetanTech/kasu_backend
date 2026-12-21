@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models import BusinessMember, Invitation, Subscription, Transaction
-from app.models.enums import Plan, TransactionStatus
+from app.models.enums import LIVE_STATUSES, Plan
 
 
 @dataclass(frozen=True)
@@ -82,7 +82,7 @@ def transactions_this_month(db: Session, business_id: uuid.UUID, now: datetime) 
             .select_from(Transaction)
             .where(
                 Transaction.business_id == business_id,
-                Transaction.status != TransactionStatus.VOIDED,
+                Transaction.status.in_(LIVE_STATUSES),
                 Transaction.created_at >= month_start(now),
             )
         )

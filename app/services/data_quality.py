@@ -55,14 +55,28 @@ def data_quality(db: Session, business_id: uuid.UUID | None, start: date, end: d
     unresolved = rows.get(ImportRowStatus.UNRESOLVED.value, 0)
 
     # --- transactions and their corrections
+    # Count the record as first entered. Reversals and replacements are the correction, not a
+    # second transaction.
     txn_stmt = select(Transaction.id, Transaction.source, Transaction.status).where(
-        Transaction.created_at >= lo, Transaction.created_at < hi
+        Transaction.created_at >= lo,
+        Transaction.created_at < hi,
+        Transaction.status != TransactionStatus.REVERSAL,
+        Transaction.replaces_id.is_(None),
     )
     if business_id:
         txn_stmt = txn_stmt.where(Transaction.business_id == business_id)
     txns = db.execute(txn_stmt).all()
     source_of = {t.id: t.source.value for t in txns}
-    provisional = sum(1 for t in txns if t.status == TransactionStatus.PROVISIONAL)
+    provisional = db.scalar(
+        select(func.count())
+        .select_from(Transaction)
+        .where(
+            Transaction.created_at >= lo,
+            Transaction.created_at < hi,
+            Transaction.status == TransactionStatus.PROVISIONAL,
+            *([Transaction.business_id == business_id] if business_id else []),
+        )
+    ) or 0
 
     corrected_fields: dict[uuid.UUID, set[str]] = defaultdict(set)
     if source_of:

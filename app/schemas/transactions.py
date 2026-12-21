@@ -96,6 +96,9 @@ class TransactionOut(ORM):
     version: int
     created_at: datetime
     updated_at: datetime
+    reverses_id: uuid.UUID | None = None
+    replaces_id: uuid.UUID | None = None
+    replaced_by_id: uuid.UUID | None = None
 
     @computed_field
     @property

@@ -13,7 +13,7 @@ Business-specific input inflation is the quantity-weighted change in purchase un
 products bought in both this period and the previous one (what the business paid, not CPI).
 """
 
-from datetime import date
+from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
@@ -35,6 +35,11 @@ def month_start(d: date) -> date:
     return d.replace(day=1)
 
 
+def _month_end(start: date) -> date:
+    """The last day of the month that begins on `start`."""
+    return (start.replace(day=28) + timedelta(days=4)).replace(day=1) - timedelta(days=1)
+
+
 def month_label(d: date) -> str:
     return d.strftime("%b %Y")
 
@@ -51,16 +56,42 @@ def index_for(db: Session, month: date) -> CpiObservation | None:
     )
 
 
-def load_index(db: Session, month: date, index_value: Decimal, source: str) -> CpiObservation:
-    """Record one month's figure. A month can only be loaded once."""
+def load_index(
+    db: Session,
+    month: date,
+    index_value: Decimal,
+    source: str,
+    base_year: str,
+    released_on: date,
+) -> CpiObservation:
+    """Record one month's figure. A month can only be loaded once.
+
+    `base_year` is the base the index is measured against, as NBS publishes it (e.g. "2024=100").
+    `released_on` is the day NBS published the figure. NBS publishes a month's index after the
+    month ends, so a release on or before the month's last day is refused.
+    """
     if index_value <= 0:
         raise InflationError("The index value must be more than zero")
     if not source.strip():
         raise InflationError("Say where the figure came from")
+    if not base_year.strip():
+        raise InflationError("Say which base year the index uses, for example 2024=100")
     start = month_start(month)
+    if released_on <= _month_end(start):
+        raise InflationError(
+            f"The release date must be after {month_label(start)} ends, since NBS publishes "
+            "a month's index after the month closes"
+        )
     if index_for(db, start) is not None:
         raise InflationError(f"A figure for {month_label(start)} is already loaded")
-    row = CpiObservation(series=SERIES, month=start, index_value=index_value, source=source.strip())
+    row = CpiObservation(
+        series=SERIES,
+        month=start,
+        index_value=index_value,
+        source=source.strip(),
+        base_year=base_year.strip(),
+        released_on=released_on,
+    )
     db.add(row)
     db.flush()
     return row
@@ -109,6 +140,16 @@ def inflation_from(
             "reason": f"No {SERIES_LABEL} figure is loaded for {' or '.join(missing)}.",
         }
 
+    if before.base_year != after.base_year:
+        # A rebase changes what the index measures, so the two months aren't comparable.
+        return {
+            **head,
+            "available": False,
+            "reason": f"{month_label(from_month)} is on base {before.base_year} and "
+            f"{month_label(to_month)} is on base {after.base_year}, so the prices can't be "
+            "compared across the rebase.",
+        }
+
     inflation = change(after.index_value, before.index_value)
     nominal = _dec(nominal_revenue_pct)
     result = {
@@ -119,6 +160,8 @@ def inflation_from(
         "inflation_pct": str(inflation),
         "nominal_revenue_growth_pct": None if nominal is None else str(nominal),
         "real_revenue_growth_pct": None,
+        "base_year": after.base_year,
+        "released_on": after.released_on.isoformat(),
         "source": after.source,
     }
     if nominal is None:

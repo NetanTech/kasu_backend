@@ -1,6 +1,10 @@
+import uuid
+
 import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
+
+from app.models import Transaction
 
 
 def _sale(**overrides):
@@ -60,14 +64,39 @@ def test_ambiguous_product_asks_instead_of_guessing(api):
     assert forced.status_code == 201
 
 
-def test_correction_keeps_history(api):
+def test_correction_keeps_history(api, db):
     txn = api.post("/transactions", json=_sale()).json()
     res = api.patch(
         f"/transactions/{txn['id']}", json={"amount": "27000", "reason": "Mistyped amount"}
     )
     assert res.status_code == 200
-    assert res.json()["amount"] == "27000.00"
-    assert res.json()["version"] == 2
+    live = res.json()
+    assert live["amount"] == "27000.00"
+    assert live["version"] == 2
+    assert live["id"] != txn["id"]
+    assert live["replaces_id"] == txn["id"]
+
+    # The first id still reads as the live replacement.
+    current = api.get(f"/transactions/{txn['id']}").json()
+    assert current["id"] == live["id"]
+    assert current["amount"] == "27000.00"
+
+    original = db.get(Transaction, uuid.UUID(txn["id"]))
+    assert original.amount_minor == 2_500_000
+    assert original.status.value == "reversed"
+    assert str(original.replaced_by_id) == live["id"]
+
+    reversals = api.get("/transactions", params={"status": "reversal"}).json()
+    assert reversals["total"] == 1
+    assert reversals["items"][0]["amount"] == "25000.00"
+    assert reversals["items"][0]["reverses_id"] == txn["id"]
+
+    page = api.get("/transactions").json()
+    assert page["total"] == 1
+    assert page["items"][0]["amount"] == "27000.00"
+
+    overview = api.get("/analytics/overview", params={"start": "2026-10-01", "end": "2026-10-31"})
+    assert overview.json()["revenue"]["value"] == "27000.00"
 
     history = api.get(f"/transactions/{txn['id']}/history").json()
     assert [e["event_type"] for e in history] == ["created", "corrected"]

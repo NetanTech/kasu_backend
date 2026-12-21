@@ -29,11 +29,11 @@ from app.core.config import get_settings
 from app.models import Business, BusinessMember, Notification, Transaction, WeeklyBrief
 from app.models.base import utcnow
 from app.models.enums import (
+    LIVE_STATUSES,
     ROLE_PERMISSIONS,
     BriefStatus,
     NotificationKind,
     Permission,
-    TransactionStatus,
 )
 from app.services.reports import weekly_brief
 
@@ -53,7 +53,7 @@ def active_business_ids(db: Session, week_end: date) -> list[uuid.UUID]:
     week_over = datetime.combine(week_end + timedelta(days=1), time.min, UTC)
     recent_activity = exists().where(
         Transaction.business_id == Business.id,
-        Transaction.status != TransactionStatus.VOIDED,
+        Transaction.status.in_(LIVE_STATUSES),
         Transaction.occurred_on > since,
         Transaction.occurred_on <= week_end,
     )

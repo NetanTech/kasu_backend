@@ -171,7 +171,9 @@ def test_health_score(shop):
     assert 0 <= h["score"] <= 100
     assert h["band"] in ("good", "fair", "needs_attention")
     assert dims["revenue"]["score"] == 0  # -27% is below the -20% floor
-    assert h["confidence"]["level"] == "high"
+    # Opening cash isn't set in this scenario, so the overview is medium and the score follows it.
+    assert h["confidence"]["level"] == "medium"
+    assert any("underlying numbers" in r for r in h["confidence"]["reasons"])
     assert "not a definitive" in h["note"]
 
 

@@ -25,3 +25,8 @@ class CpiObservation(UUIDPk, CreatedAt, Base):
     index_value: Mapped[Decimal] = mapped_column(Numeric(18, 4))
     # Where the figure came from: the publication and table it was copied from.
     source: Mapped[str] = mapped_column(String(200))
+    # The base the index is measured against, as published (e.g. "2024=100"). Figures on
+    # different bases are never compared: NBS rebased its CPI, so a series can't be spliced.
+    base_year: Mapped[str] = mapped_column(String(40))
+    # The day NBS published this figure. Used to schedule loads and to show "latest available".
+    released_on: Mapped[date] = mapped_column(Date)

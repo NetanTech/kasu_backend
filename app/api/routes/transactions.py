@@ -28,6 +28,7 @@ from app.schemas.transactions import (
 from app.services import ledger
 from app.services.billing import require_transactions
 from app.services.classification import normalize_category
+from app.services.ledger import LIVE_STATUSES
 from app.services.memory import resolve_counterparty, resolve_product
 from app.services.normalization import normalize_channel, normalize_location, to_minor
 from app.services.sync import SyncConflict, apply_correct_with_sync, record_create
@@ -83,6 +84,18 @@ def _get(
     txn = db.scalar(stmt if own_record else _visible(stmt, ctx))
     if txn is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Transaction not found")
+    live = ledger.live_transaction(db, txn)
+    if live.id != txn.id:
+        live = db.scalar(
+            select(Transaction)
+            .options(selectinload(Transaction.product), selectinload(Transaction.counterparty))
+            .where(Transaction.id == live.id, Transaction.business_id == ctx.id)
+        )
+        if live is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Transaction not found")
+        if not own_record and not ctx.can(Permission.VIEW_PERSONAL) and live.kind in PERSONAL_KINDS:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Transaction not found")
+        return live
     return txn
 
 
@@ -235,7 +248,7 @@ def list_transactions(
     if status_:
         stmt = stmt.where(Transaction.status.in_(status_))
     else:
-        stmt = stmt.where(Transaction.status != TransactionStatus.VOIDED)
+        stmt = stmt.where(Transaction.status.in_(LIVE_STATUSES))
     if product_id:
         stmt = stmt.where(Transaction.product_id == product_id)
     if q:
@@ -278,10 +291,12 @@ def correct_transaction(
     ctx: BusinessContext = Depends(require(Permission.RECORD)),
     db: Session = Depends(get_db),
 ) -> TransactionOut:
-    """Correct a transaction. The previous version is preserved in its event history.
+    """Correct a transaction with a reversing entry and a replacement.
 
-    With `base_version`, a stale client that changes material fields is held as needs_review
-    (D7) unless the actor is the owner, who wins. Query `GET .../sync` for status.
+    The original amounts stay as recorded. The response is the live replacement. An id from
+    before the correction still resolves to that live row. With `base_version`, a stale client
+    that changes material fields is held as needs_review (D7) unless the actor is the owner,
+    who wins. Query `GET .../sync` for status.
     """
     txn = _get(db, ctx, transaction_id)
     updates = body.model_dump(exclude_unset=True)
@@ -325,7 +340,7 @@ def correct_transaction(
             entered_unit=entry.entered_unit,
         )
     try:
-        apply_correct_with_sync(
+        live, _sync = apply_correct_with_sync(
             db,
             txn,
             updates,
@@ -350,8 +365,7 @@ def correct_transaction(
     except ledger.LedgerError as exc:
         db.rollback()
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from None
-    db.expire(txn)
-    return _out(_get(db, ctx, transaction_id))
+    return _out(_get(db, ctx, live.id))
 
 
 @router.post("/{transaction_id}/confirm", response_model=TransactionOut)
@@ -362,7 +376,7 @@ def confirm_transaction(
 ) -> TransactionOut:
     txn = _get(db, ctx, transaction_id)
     try:
-        ledger.confirm_transaction(db, txn, ctx.user.id)
+        txn = ledger.confirm_transaction(db, txn, ctx.user.id)
         db.commit()
     except ledger.LedgerError as exc:
         db.rollback()
@@ -380,7 +394,7 @@ def void_transaction(
     """Retract a transaction. It stays in the audit trail but no longer counts anywhere."""
     txn = _get(db, ctx, transaction_id)
     try:
-        ledger.void_transaction(db, txn, ctx.user.id, body.reason)
+        txn = ledger.void_transaction(db, txn, ctx.user.id, body.reason)
         db.commit()
     except ledger.LedgerError as exc:
         db.rollback()
@@ -394,14 +408,9 @@ def transaction_history(
     ctx: BusinessContext = Depends(get_business),
     db: Session = Depends(get_db),
 ) -> list[TransactionEvent]:
+    txn = db.get(Transaction, transaction_id)
+    if txn is None or txn.business_id != ctx.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Transaction not found")
+    # History is the logical record, including corrections made after this id was reversed.
     _get(db, ctx, transaction_id)
-    return list(
-        db.scalars(
-            select(TransactionEvent)
-            .where(
-                TransactionEvent.transaction_id == transaction_id,
-                TransactionEvent.business_id == ctx.id,
-            )
-            .order_by(TransactionEvent.version)
-        )
-    )
+    return ledger.correction_history(db, txn)

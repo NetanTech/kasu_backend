@@ -84,6 +84,12 @@ class TransactionStatus(StrEnum):
     CONFIRMED = "confirmed"  # trusted; drives analytics
     PROVISIONAL = "provisional"  # stored, but low confidence / unconfirmed (PRD §19)
     VOIDED = "voided"  # retracted; kept for audit, excluded from analytics
+    REVERSED = "reversed"  # cancelled by a later correction; amounts stay as first recorded
+    REVERSAL = "reversal"  # the reversing entry that cancels a reversed row
+
+
+# Rows that still count in lists, stock, profit and plan usage.
+LIVE_STATUSES = (TransactionStatus.CONFIRMED, TransactionStatus.PROVISIONAL)
 
 
 class TransactionSource(StrEnum):

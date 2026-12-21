@@ -1,8 +1,8 @@
 """Offline sync status and D7 conflict handling (PRD §7.4).
 
-Corrections still update the transaction projection in place (Size M). Conflicts on material
-fields are not applied silently: they become `needs_review` unless the actor is the owner, who
-wins and is logged. Both sides of every conflict are stored for restore.
+A correction appends a reversing entry and a replacement; the original amounts stay as recorded.
+Conflicts on material fields are not applied silently: they become `needs_review` unless the
+actor is the owner, who wins and is logged. Both sides of every conflict are stored for restore.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.models import SyncOperation, Transaction
 from app.models.enums import MemberRole, SyncEntityType, SyncOpKind, SyncOpStatus
-from app.services.ledger import SNAPSHOT_FIELDS, _jsonable, snapshot
+from app.services.ledger import _jsonable, snapshot
 
 # Fields that must never silently overwrite on a version conflict (D7).
 MATERIAL_FIELDS = frozenset(
@@ -268,20 +268,21 @@ def resolve(
     txn = db.get(Transaction, op.entity_id)
     if txn is None:
         raise ValueError("Transaction no longer exists")
+    txn = ledger.live_transaction(db, txn)
 
     payload = (op.payload or {}).get("updates") or {}
     # Drop non-ledger keys
-    updates = {k: v for k, v in payload.items() if k in SNAPSHOT_FIELDS or k == "amount_minor"}
+    updates = {k: v for k, v in payload.items() if k in ledger.CORRECTABLE_FIELDS}
     reason = (op.payload or {}).get("reason")
-    ledger.correct_transaction(db, txn, updates, actor_user_id, reason)
+    live = ledger.correct_transaction(db, txn, updates, actor_user_id, reason)
     op.status = SyncOpStatus.RESOLVED
     op.resolution = {
         "action": "apply_client",
         "by": str(actor_user_id),
-        "server_version_after": txn.version,
+        "server_version_after": live.version,
     }
     op.notice = (
         op.notice or ""
     ) + " Resolved: owner applied the offline client version. Both versions remain logged."
-    op.server_version = txn.version
+    op.server_version = live.version
     return op
