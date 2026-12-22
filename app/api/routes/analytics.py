@@ -127,6 +127,23 @@ def expenses(
     }
 
 
+@router.get("/expense-summary")
+def expense_summary(
+    start: date | None = None,
+    end: date | None = None,
+    include_provisional: bool = Query(default=False),
+    ctx: BusinessContext = Depends(require(Permission.VIEW_FINANCIALS)),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Business, personal and owner-withdrawal spending for the period, each with the
+    previous period's amount and the change."""
+    s, e = _range(start, end)
+    return {
+        "currency": ctx.business.currency,
+        **analytics.expense_summary(db, ctx.id, s, e, include_provisional),
+    }
+
+
 @router.get("/inventory")
 def inventory(
     as_of: date | None = None,

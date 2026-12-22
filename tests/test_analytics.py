@@ -221,3 +221,28 @@ def test_cash_bridge_ties_profit_to_cash(api):
     assert b["owner_withdrawals"]["value"] == "200000.00"
     assert b["unexplained_difference"]["value"] == "0.00"
     assert b["closing_cash"]["value"] == "-330000.00"
+
+
+def test_expense_summary_splits_business_personal_and_withdrawals(api):
+    """Business, personal and owner withdrawals are kept apart and compared with the
+    previous month; the total agrees with the category breakdown."""
+    _txn(api, "expense", 10_000, "2026-09-05", category="rent")
+    _txn(api, "expense", 30_000, "2026-10-04", category="rent")
+    _txn(api, "expense", 5_000, "2026-10-08", category="transport")
+    _txn(api, "personal_expense", 4_000, "2026-10-09", category="food")
+    _txn(api, "owner_withdrawal", 20_000, "2026-10-10")
+
+    s = api.get("/analytics/expense-summary", params=OCT).json()
+    assert s["previous_period"] == {"start": "2026-09-01", "end": "2026-09-30"}
+    lines = s["lines"]
+    assert lines["business"]["amount"] == "35000.00"
+    assert lines["business"]["previous_amount"] == "10000.00"
+    assert lines["business"]["change_pct"] == "250.0"
+    assert lines["personal"]["amount"] == "4000.00"
+    assert lines["personal"]["previous_amount"] == "0.00"
+    assert lines["personal"]["change_pct"] is None  # no previous spend to compare against
+    assert lines["withdrawals"]["amount"] == "20000.00"
+    assert lines["total"]["amount"] == "59000.00"
+
+    breakdown = api.get("/analytics/expenses", params=OCT).json()
+    assert breakdown["total"] == lines["business"]["amount"]

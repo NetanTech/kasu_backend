@@ -820,6 +820,42 @@ def expense_breakdown_from(view: LedgerView, start: date, end: date) -> dict:
     }
 
 
+def expense_summary_from(view: LedgerView, start: date, end: date) -> dict:
+    """Spending split three ways (business, personal, owner withdrawals), each compared with
+    the previous period. Uses the same records as expense_breakdown_from so the figures agree."""
+    prev_start, prev_end = previous_period(start, end)
+    kinds = {
+        "business": K.EXPENSE,
+        "personal": K.PERSONAL_EXPENSE,
+        "withdrawals": K.OWNER_WITHDRAWAL,
+    }
+
+    def totals(s: date, e: date) -> dict[str, Decimal]:
+        out = {name: Decimal(0) for name in kinds}
+        for t in view.between(s, e):
+            for name, kind in kinds.items():
+                if t.kind == kind:
+                    out[name] += t.amount_minor
+        out["total"] = sum(out.values(), Decimal(0))
+        return out
+
+    cur = totals(start, end)
+    prev = totals(prev_start, prev_end)
+    lines = {
+        name: {
+            "amount": str(money(cur[name])),
+            "previous_amount": str(money(prev[name])),
+            "change_pct": change(cur[name], prev[name]),
+        }
+        for name in (*kinds, "total")
+    }
+    return {
+        "period": {"start": start, "end": end},
+        "previous_period": {"start": prev_start, "end": prev_end},
+        "lines": lines,
+    }
+
+
 # --------------------------------------------------------------------------- db-facing wrappers
 
 
@@ -840,3 +876,8 @@ def product_performance(db, business_id, start, end, include_provisional=False) 
 def expense_breakdown(db, business_id, start, end, include_provisional=False) -> dict:
     view = LedgerView(db, business_id, end, include_provisional)
     return expense_breakdown_from(view, start, end)
+
+
+def expense_summary(db, business_id, start, end, include_provisional=False) -> dict:
+    view = LedgerView(db, business_id, end, include_provisional)
+    return expense_summary_from(view, start, end)
