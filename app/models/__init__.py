@@ -1,6 +1,7 @@
 from app.models.analytics_events import AnalyticsEvent
 from app.models.billing import Subscription
 from app.models.briefs import Notification, WeeklyBrief
+from app.models.categories import ExpenseCategory
 from app.models.consent import ConsentRecord
 from app.models.deletion import DeletionReceipt
 from app.models.imports import ImportBatch, ImportRow
@@ -28,6 +29,7 @@ __all__ = [
     "BusinessMember",
     "Counterparty",
     "DeletionReceipt",
+    "ExpenseCategory",
     "ImportBatch",
     "ImportRow",
     "MarketPrice",

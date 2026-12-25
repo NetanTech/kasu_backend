@@ -20,6 +20,7 @@ from datetime import date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
+from app.models import Business
 from app.models.enums import TransactionKind
 from app.services.analytics import Confidence, LedgerView, Metric, money
 from app.services.inventory import inventory_from
@@ -235,7 +236,9 @@ def _run_out(item, weekly: list[Decimal], as_of: date) -> dict:
 
 
 def stock_forecast(view: LedgerView, as_of: date) -> dict:
-    items = inventory_from(view, as_of)["_items"]
+    business = view.db.get(Business, view.business_id)
+    low_stock_days = business.alert_low_stock_days if business else 16
+    items = inventory_from(view, as_of, low_stock_days=low_stock_days)["_items"]
     weekly = _weekly_sales(view, as_of)
     rows: list[dict] = []
     declined: list[_Declined] = []

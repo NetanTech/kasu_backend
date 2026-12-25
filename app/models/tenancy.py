@@ -1,7 +1,7 @@
 import uuid
 from datetime import date
 
-from sqlalchemy import BigInteger, Boolean, Date, ForeignKey, String, UniqueConstraint
+from sqlalchemy import BigInteger, Boolean, Date, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.db import Base
@@ -35,6 +35,10 @@ class Business(UUIDPk, CreatedAt, Base):
     # When as_of is null, the opening applies before every recorded transaction.
     opening_cash_minor: Mapped[int] = mapped_column(BigInteger, default=0)
     opening_cash_as_of: Mapped[date | None] = mapped_column(Date)
+    # Alert thresholds shown in settings. Defaults match the settings screen.
+    alert_low_stock_days: Mapped[int] = mapped_column(Integer, default=16)
+    alert_spending_increase_pct: Mapped[int] = mapped_column(Integer, default=25)
+    alert_personal_use_pct: Mapped[int] = mapped_column(Integer, default=80)
 
     members: Mapped[list["BusinessMember"]] = relationship(back_populates="business")
 

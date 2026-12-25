@@ -109,6 +109,7 @@ def _status(
     last_sale: date | None,
     first_purchase: date | None,
     as_of: date,
+    low_stock_days: int = REORDER_WHEN_DAYS_LEFT,
 ) -> StockStatus:
     if not known:
         return "unknown"  # only sales recorded; we can't know what's on the shelf
@@ -117,7 +118,7 @@ def _status(
     idle_since = last_sale or first_purchase
     if idle_since and (as_of - idle_since).days >= DEAD_AFTER_DAYS:
         return "dead"
-    if days_left is not None and days_left <= REORDER_WHEN_DAYS_LEFT:
+    if days_left is not None and days_left <= low_stock_days:
         return "low"
     if daily == 0 or (days_left is not None and days_left > SLOW_WHEN_DAYS_LEFT):
         return "slow"
@@ -125,7 +126,10 @@ def _status(
 
 
 def inventory_from(
-    view: LedgerView, as_of: date | None = None, window_days: int = DEFAULT_WINDOW_DAYS
+    view: LedgerView,
+    as_of: date | None = None,
+    window_days: int = DEFAULT_WINDOW_DAYS,
+    low_stock_days: int = REORDER_WHEN_DAYS_LEFT,
 ) -> dict:
     as_of = as_of or view.until
     window_start = as_of - timedelta(days=window_days - 1)
@@ -156,7 +160,16 @@ def inventory_from(
         daily = sold[pid] / effective_days
         known = s.purchased_qty > 0 or s.last_count is not None
         days_left = s.qty / daily if daily > 0 and known else None
-        status = _status(s.qty, known, days_left, daily, s.last_sale, s.first_purchase, as_of)
+        status = _status(
+            s.qty,
+            known,
+            days_left,
+            daily,
+            s.last_sale,
+            s.first_purchase,
+            as_of,
+            low_stock_days,
+        )
 
         reorder_qty = reorder_cost = None
         if status in ("low", "out_of_stock") and daily > 0:
