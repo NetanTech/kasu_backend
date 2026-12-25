@@ -154,7 +154,14 @@ def inventory(
     """Estimated stock, days of stock left, fast/slow/dead stock and reorder suggestions."""
     as_of = as_of or local_today()
     view = analytics.LedgerView(db, ctx.id, as_of)
-    return {"currency": ctx.business.currency, **public(inventory_from(view, as_of, window_days))}
+    return {
+        "currency": ctx.business.currency,
+        **public(
+            inventory_from(
+                view, as_of, window_days, low_stock_days=ctx.business.alert_low_stock_days
+            )
+        ),
+    }
 
 
 @router.get("/customers")

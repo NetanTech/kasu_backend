@@ -18,6 +18,7 @@ from app.schemas.business import (
     BusinessCreate,
     BusinessOut,
     BusinessUpdate,
+    ProductCreate,
     ProductOut,
     ProductUnitIn,
     ProductUnitOut,
@@ -27,7 +28,7 @@ from app.schemas.business import (
 from app.schemas.deletion import BusinessDeleteIn, DeletionOut
 from app.services.deletion import delete_business, remove_source_files
 from app.services.export import business_export
-from app.services.memory import AliasConflict, add_product_alias
+from app.services.memory import AliasConflict, add_product_alias, resolve_product
 from app.services.normalization import from_minor, to_minor
 from app.services.product_metrics import emit_once
 from app.services.units import (
@@ -157,6 +158,42 @@ def list_products(
     return list(
         db.scalars(select(Product).where(Product.business_id == ctx.id).order_by(Product.name))
     )
+
+
+@router.post(
+    "/{business_id}/products",
+    response_model=ProductOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_product(
+    body: ProductCreate,
+    ctx: BusinessContext = Depends(require(Permission.RECORD)),
+    db: Session = Depends(get_db),
+) -> Product:
+    """Add a product to the catalogue. Sales and purchases still create products on their own."""
+    found = resolve_product(db, ctx.id, body.name, create=False)
+    if found.entity is not None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, f"{found.entity.name} is already in the catalogue"
+        )
+    if found.suggestion:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            found.issue or f"{body.name.strip()} looks like {found.suggestion}",
+        )
+    created = resolve_product(db, ctx.id, body.name, create=True, force_new=True)
+    if created.entity is None:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            created.issue or "Could not add that product",
+        )
+    if body.unit:
+        created.entity.unit = canonical_unit(body.unit)
+    if body.category:
+        created.entity.category = body.category
+    db.commit()
+    db.refresh(created.entity)
+    return created.entity
 
 
 def _product(db: Session, ctx: BusinessContext, product_id: uuid.UUID) -> Product:

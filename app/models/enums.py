@@ -113,6 +113,11 @@ class CounterpartyKind(StrEnum):
     SUPPLIER = "supplier"
 
 
+class ExpenseCategoryGroup(StrEnum):
+    BUSINESS = "business"
+    PERSONAL = "personal"
+
+
 class ImportStatus(StrEnum):
     NEEDS_REVIEW = "needs_review"
     COMMITTED = "committed"

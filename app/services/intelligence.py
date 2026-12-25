@@ -14,7 +14,7 @@ from typing import Any, Literal
 
 from sqlalchemy import func, select
 
-from app.models import ImportRow
+from app.models import Business, ImportRow
 from app.models.enums import ImportRowStatus, Settlement, TransactionKind
 from app.services.analytics import (
     Basis,
@@ -136,6 +136,8 @@ class Snapshot:
     period_flows: dict[str, Decimal]
     unresolved_import_rows: int
     inflation: dict[str, Any]
+    spending_increase_pct: Decimal
+    personal_use_pct: Decimal
 
 
 def build_snapshot(view: LedgerView, start: date, end: date) -> Snapshot:
@@ -157,6 +159,12 @@ def build_snapshot(view: LedgerView, start: date, end: date) -> Snapshot:
     )
     overview = overview_from(view, start, end)
     inflation = inflation_from(view.db, overview["change_vs_previous_pct"]["revenue"], start, end)
+    business = view.db.get(Business, view.business_id)
+    low_stock_days = business.alert_low_stock_days if business else 16
+    spending_increase_pct = Decimal(
+        business.alert_spending_increase_pct if business else EXPENSE_CATEGORY_RISE_PCT
+    )
+    personal_use_pct = Decimal(business.alert_personal_use_pct if business else 80)
     return Snapshot(
         view=view,
         start=start,
@@ -164,12 +172,14 @@ def build_snapshot(view: LedgerView, start: date, end: date) -> Snapshot:
         overview=overview,
         products=product_performance_from(view, start, end),
         expenses=expense_breakdown_from(view, start, end),
-        inventory=inventory_from(view, as_of=end),
+        inventory=inventory_from(view, as_of=end, low_stock_days=low_stock_days),
         customers=customers_from(view, start, end),
         input_costs=input_cost_changes(view, start, end),
         period_flows=dict(flows),
         unresolved_import_rows=unresolved or 0,
         inflation=inflation,
+        spending_increase_pct=spending_increase_pct,
+        personal_use_pct=personal_use_pct,
     )
 
 
@@ -383,7 +393,7 @@ def _expenses(s: Snapshot) -> list[Insight]:
         chg, share = _d(cat["change_pct"]), _d(cat["share_pct"])
         if chg is None or share is None:
             continue
-        if chg >= EXPENSE_CATEGORY_RISE_PCT and share >= EXPENSE_CATEGORY_MIN_SHARE_PCT:
+        if chg >= s.spending_increase_pct and share >= EXPENSE_CATEGORY_MIN_SHARE_PCT:
             label = cat["category"].replace("_", " ")
             extra = Decimal(cat["amount"]) - Decimal(cat["previous_amount"])
             out.append(
@@ -464,7 +474,7 @@ def _profit_and_cash(s: Snapshot) -> list[Insight]:
                     confidence=conf,
                 )
             )
-        elif withdrawn >= net * Decimal("0.7"):
+        elif withdrawn >= net * (s.personal_use_pct / Decimal(100)):
             out.append(
                 Insight(
                     code="high_withdrawals",

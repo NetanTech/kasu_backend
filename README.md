@@ -172,6 +172,14 @@ tests/           API-level tests against real Postgres
   (for example "No NBS headline CPI figure is loaded for Sep 2026.").
 - Intelligence: `GET /businesses/{id}/insights`, `GET .../health-score`, `GET .../dashboard`
   (all `?start=&end=`), `GET .../brief?week_ending=`
+- Questions: `POST /businesses/{id}/questions` (`{"question", "start", "end"}`). Answers come
+  only from computed ledger figures. The reply has what happened, why, evidence, confidence,
+  what to do, and the metric sources used. Questions the records cannot support return
+  `not_enough_data`. The default period is the last 30 days.
+- Settings: `GET|POST /businesses/{id}/expense-categories`, `DELETE .../expense-categories/{cid}`
+  (owner; a category in use cannot be removed), `GET|PUT /businesses/{id}/alert-settings`
+  (`low_stock_days`, `spending_increase_pct`, `personal_use_pct`; owner updates). Inventory and
+  insights use these thresholds.
 
 ## Data export and deletion (PRD §31)
 
@@ -188,7 +196,7 @@ Business export (`format: "kasu.business-export"`, `format_version: 1`):
 | `transactions` | Every transaction, each with `events`: its full history (created, corrected, confirmed, voided), oldest first. |
 | `imports` | Every import batch with its `rows` (staged values, issues, confidence) and `source_file`: the original upload as `content_base64`, with `sha256` and `filename`. `available: false` if the file is no longer on disk. |
 | `invitations`, `audit_events`, `access_denials` | Team history and the security log for this business. |
-| `products`, `product_units`, `product_aliases`, `counterparties` | Business memory. |
+| `products`, `product_units`, `product_aliases`, `counterparties`, `expense_categories` | Business memory, including categories added in settings. Alert thresholds are on the business record. |
 | `stock_counts`, `market_prices`, `weekly_briefs`, `notifications` | Stock counts, market prices, briefs and in-app notifications. |
 | `consent_records` | Every consent decision for the business, with its policy version and who decided it. |
 | `record_counts` | How many of each record the file holds. |

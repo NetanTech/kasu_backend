@@ -15,10 +15,14 @@ from app.api.routes import (
     imports,
     market_prices,
     partners,
+    questions,
     stock,
     sync,
     team,
     transactions,
+)
+from app.api.routes import (
+    settings as settings_routes,
 )
 from app.core.config import get_settings
 from app.core.db import engine
@@ -54,6 +58,8 @@ for module in (
     capture,
     billing,
     sync,
+    questions,
+    settings_routes,
 ):
     app.include_router(module.router, prefix="/v1")
 app.include_router(consent.router, prefix="/v1")
